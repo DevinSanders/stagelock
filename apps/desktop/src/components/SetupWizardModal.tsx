@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type {
   CaptureDeviceInfo,
@@ -27,10 +27,19 @@ export const SetupWizardModal: React.FC<Props> = ({
   const [ndiFound, setNdiFound] = useState<NdiDiscoveredSource[] | null>(null);
   const [onvifFound, setOnvifFound] = useState<OnvifDiscoveredDevice[] | null>(null);
   const [usbFound, setUsbFound] = useState<CaptureDeviceInfo[] | null>(null);
+  const backdropDownRef = useRef(false);
 
   useEffect(() => {
     void api.getRemoteInfo().then(setRemote).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const runFullDiscovery = async () => {
     setScanning(true);
@@ -49,7 +58,18 @@ export const SetupWizardModal: React.FC<Props> = ({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal" style={{ width: 620 }} onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h3 style={{ margin: 0, fontSize: 16 }}>System Readiness, Discovery &amp; About</h3>

@@ -163,4 +163,183 @@ describe("AddCameraModal (all video & PTZ protocols, discovery happy & failure p
     fireEvent.click(screen.getByRole("button", { name: "Scan ONVIF" }));
     await waitFor(() => expect(screen.getByText("ONVIF LAN scan failed")).toBeInTheDocument());
   });
+
+  it("edits an existing USB camera without clobbering fields, ignores stray backdrop clicks, surfaces save errors, and supports 2-click delete", async () => {
+    vi.spyOn(api, "discoverUsb").mockResolvedValue({
+      devices: [
+        {
+          device_id: "\\\\?\\usb#vid_04b4#global",
+          name: "Cyt-FX4",
+          api: "mediafoundation",
+          max_width: 1920,
+          max_height: 1080,
+        },
+      ],
+    });
+    const onSave = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("HTTP 500: DB locked"))
+      .mockResolvedValueOnce(undefined);
+    const onDelete = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("HTTP 500: Remove failed"))
+      .mockResolvedValueOnce(undefined);
+    const onClose = vi.fn();
+
+    const existing = {
+      id: "cam-usb-1",
+      name: "Stage USB Cam",
+      enabled: true,
+      source: {
+        kind: "usb" as const,
+        device_id: "\\\\?\\usb#vid_9999#saved",
+        device_name: "Saved Capture",
+        width: 1280,
+        height: 720,
+        fps: 30,
+      },
+      ptz: { protocol: "visca_ip_raw_tcp" as const, host: "10.0.0.50", port: 5678 },
+      ndi_output: { enabled: true, stream_name: "StageLock - USB", include_color_adjustments: true },
+      framing: {
+        auto_track_enabled: true,
+        preset: "waist_up" as const,
+        rule_of_thirds: "center" as const,
+        auto_focus_enabled: true,
+        focus_strategy: "one_push_af" as const,
+        deadzone_x: 0.08,
+        deadzone_y: 0.06,
+        deadzone_zoom: 0.12,
+        max_speed: 0.65,
+        tally_damping_enabled: true,
+      },
+      color: {
+        white_balance_temp: 0,
+        white_balance_tint: 0,
+        exposure: 0,
+        contrast: 1,
+        saturation: 1,
+        sharpness: 0,
+        brightness: 0,
+      },
+      vmix: {},
+      presets: [{ slot: 1, name: "Wide" }],
+    };
+
+    const { container } = render(
+      <AddCameraModal initialCamera={existing} onClose={onClose} onSave={onSave} onDelete={onDelete} />
+    );
+
+    // Wait for USB scan to complete and verify existing camera name & PTZ were NOT clobbered
+    await waitFor(() => expect(screen.getByText(/Cyt-FX4/)).toBeInTheDocument());
+    expect(screen.getByDisplayValue("Stage USB Cam")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("10.0.0.50")).toBeInTheDocument();
+    expect(screen.getByText(/Saved Capture \(Saved\)/)).toBeInTheDocument();
+
+    // Stray click on backdrop MUST NOT close the camera wizard while editing!
+    fireEvent.click(container.querySelector(".modal-backdrop") as HTMLElement);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // First save fails -> displays alert and stays open
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("HTTP 500: DB locked"));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Switch to discovered Cyt-FX4, change USB resolution & FPS, and save succeeds preserving id & framing
+    const selects = screen.getAllByRole("combobox");
+    fireEvent.change(selects[1], { target: { value: "\\\\?\\usb#vid_04b4#global" } });
+    fireEvent.change(selects[2], { target: { value: "1280x720" } });
+    fireEvent.change(screen.getByDisplayValue("30"), { target: { value: "60" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(2));
+    expect(onSave.mock.calls[1][1]).toBe(true);
+    expect(onSave.mock.calls[1][0].id).toBe("cam-usb-1");
+    expect(onSave.mock.calls[1][0].source).toMatchObject({
+      kind: "usb",
+      device_id: "\\\\?\\usb#vid_04b4#global",
+      width: 1280,
+      height: 720,
+      fps: 60,
+    });
+
+    // Two-click delete inside Edit Camera modal (first failure displays alert, second succeeds)
+    fireEvent.click(screen.getByRole("button", { name: "Remove Camera" }));
+    expect(onDelete).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Remove Camera" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("HTTP 500: Remove failed"));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Remove Camera" }));
+    await waitFor(() => expect(onDelete).toHaveBeenCalledTimes(2));
+    expect(onDelete).toHaveBeenLastCalledWith(existing);
+
+    // Escape key closes cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("pre-fills ONVIF and Canon XC camera settings in Edit mode", async () => {
+    vi.spyOn(api, "discoverOnvif").mockResolvedValue({ devices: [] });
+    const onvifCam = {
+      id: "cam-onvif-1",
+      name: "Sanctuary PTZ",
+      enabled: true,
+      source: {
+        kind: "onvif" as const,
+        host: "10.0.1.20",
+        port: 8080,
+        username: "op",
+        password: "pw",
+        resolved_rtsp_url: "rtsp://10.0.1.20:554/h264",
+      },
+      ptz: {
+        protocol: "onvif" as const,
+        host: "10.0.1.20",
+        port: 8080,
+        username: "op",
+        password: "pw",
+        profile_token: "Prof1",
+      },
+      ndi_output: { enabled: false, stream_name: "StageLock - Sanctuary", include_color_adjustments: true },
+      framing: {
+        auto_track_enabled: false,
+        preset: "waist_up" as const,
+        rule_of_thirds: "center" as const,
+        auto_focus_enabled: true,
+        focus_strategy: "one_push_af" as const,
+        deadzone_x: 0.08,
+        deadzone_y: 0.06,
+        deadzone_zoom: 0.12,
+        max_speed: 0.65,
+        tally_damping_enabled: true,
+      },
+      color: {
+        white_balance_temp: 0,
+        white_balance_tint: 0,
+        exposure: 0,
+        contrast: 1,
+        saturation: 1,
+        sharpness: 0,
+        brightness: 0,
+      },
+      vmix: {},
+      presets: [],
+    };
+    const { rerender } = render(<AddCameraModal initialCamera={onvifCam} onClose={vi.fn()} onSave={vi.fn()} />);
+    await waitFor(() => expect(screen.getByDisplayValue("Sanctuary PTZ")).toBeInTheDocument());
+    expect(screen.getAllByDisplayValue("10.0.1.20").length).toBeGreaterThan(0);
+
+    // Also cover Canon XC PTZ initialization branch
+    rerender(
+      <AddCameraModal
+        key="canon"
+        initialCamera={{
+          ...onvifCam,
+          id: "cam-canon",
+          source: { kind: "rtsp", url: "rtsp://10.0.1.30/live", latency_ms: 80, prefer_tcp: true },
+          ptz: { protocol: "canon_xc", host: "10.0.1.30", port: 80, username: "canon", password: "xc" },
+        }}
+        onClose={vi.fn()}
+        onSave={vi.fn()}
+      />
+    );
+    expect(screen.getByDisplayValue("rtsp://10.0.1.30/live")).toBeInTheDocument();
+  });
 });

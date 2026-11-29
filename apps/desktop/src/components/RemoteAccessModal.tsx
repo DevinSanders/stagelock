@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
 import { api } from "../api";
 import type { RemoteInfo } from "../types";
@@ -11,6 +11,7 @@ export const RemoteAccessModal: React.FC<Props> = ({ onClose }) => {
   const [info, setInfo] = useState<RemoteInfo | null>(null);
   const [selectedUrl, setSelectedUrl] = useState<string>("");
   const [copied, setCopied] = useState(false);
+  const backdropDownRef = useRef(false);
 
   useEffect(() => {
     void api.getRemoteInfo().then((res) => {
@@ -18,6 +19,14 @@ export const RemoteAccessModal: React.FC<Props> = ({ onClose }) => {
       setSelectedUrl(res.lan_urls[0] ?? res.local_url);
     });
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   const copyUrl = async (text: string) => {
     try {
@@ -30,7 +39,18 @@ export const RemoteAccessModal: React.FC<Props> = ({ onClose }) => {
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) {
+          onClose();
+        }
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal" onClick={(e) => e.stopPropagation()}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h3 style={{ margin: 0, fontSize: 15 }}>Remote Control PWA (iPhone / iPad / Android)</h3>

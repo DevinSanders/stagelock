@@ -84,11 +84,12 @@ describe("SetupWizardModal (diagnostics, source discovery happy & failure paths)
     vi.spyOn(api, "discoverOnvif").mockRejectedValue(new Error("onvif err"));
     vi.spyOn(api, "discoverUsb").mockRejectedValue(new Error("usb err"));
 
-    render(
+    const onClose = vi.fn();
+    const { container } = render(
       <SetupWizardModal
         capabilities={{ ...CAPS_OK, gstreamer_available: false, gstreamer_version: undefined, ndi_runtime_available: false }}
         visionStatus={null}
-        onClose={vi.fn()}
+        onClose={onClose}
         onOpenAddCamera={vi.fn()}
       />
     );
@@ -98,5 +99,21 @@ describe("SetupWizardModal (diagnostics, source discovery happy & failure paths)
 
     fireEvent.click(screen.getByRole("button", { name: /Scan NDI \+ ONVIF \+ USB/i }));
     await waitFor(() => expect(screen.getAllByText(/0 found/)).toHaveLength(3));
+
+    // Dragging mouse from inside modal to backdrop does NOT close modal
+    const backdrop = container.querySelector(".modal-backdrop") as HTMLElement;
+    const modal = container.querySelector(".modal") as HTMLElement;
+    fireEvent.mouseDown(modal);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Clicking directly on backdrop closes cleanly
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Escape key closes cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

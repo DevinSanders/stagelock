@@ -130,4 +130,30 @@ describe("CameraMonitor (telemetry HUD, tally borders, overlays & tap-to-track)"
     expect(container.querySelector(".tally-preview")).toBeInTheDocument();
     expect(screen.getByText("SEARCHING")).toBeInTheDocument();
   });
+
+  it("displays stream error / reconnecting diagnostic overlay with Edit Camera Source shortcut", () => {
+    vi.stubGlobal("VideoDecoder", undefined);
+    const onEdit = vi.fn();
+    render(
+      <CameraMonitor
+        camera={BASE_CAM}
+        telemetry={{
+          ...TELEMETRY,
+          stream_status: {
+            state: "reconnecting",
+            attempt: 2,
+            last_error: "USB camera is busy or already in use by another application",
+          },
+        }}
+        showGrid={false}
+        showSkeleton={false}
+        onSelectPoint={vi.fn()}
+        onEditCamera={onEdit}
+      />
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Source Offline \(Retry #2\)/);
+    expect(screen.getByRole("alert")).toHaveTextContent(/USB camera is busy/);
+    fireEvent.click(screen.getByRole("button", { name: /Edit Camera Source/i }));
+    expect(onEdit).toHaveBeenCalledTimes(1);
+  });
 });

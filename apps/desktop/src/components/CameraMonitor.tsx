@@ -9,6 +9,8 @@ interface Props {
   showSkeleton: boolean;
   maxFps?: number;
   onSelectPoint: (normX: number, normY: number) => void;
+  onEditCamera?: () => void;
+  onContextMenu?: (e: React.MouseEvent) => void;
 }
 
 export const CameraMonitor: React.FC<Props> = ({
@@ -18,6 +20,8 @@ export const CameraMonitor: React.FC<Props> = ({
   showSkeleton,
   maxFps,
   onSelectPoint,
+  onEditCamera,
+  onContextMenu,
 }) => {
   const [transport, setTransport] = useState<{ mode: "h264" | "mjpeg"; encoder?: string }>({
     mode: "h264",
@@ -45,11 +49,18 @@ export const CameraMonitor: React.FC<Props> = ({
       ? `${telemetry.stream_status.width}×${telemetry.stream_status.height} @ ${Math.round(telemetry.stream_status.fps)}fps · ${telemetry.stream_status.decoder_name}`
       : telemetry?.stream_status.state ?? "connecting";
 
+  const streamError =
+    telemetry?.stream_status.state === "reconnecting"
+      ? telemetry.stream_status.last_error
+      : telemetry?.stream_status.state === "error"
+        ? telemetry.stream_status.message
+        : null;
+
   const anchor = telemetry?.target_anchor ?? [0.5, 0.3];
   const dz = telemetry?.deadzone ?? { x: 0.42, y: 0.24, width: 0.16, height: 0.12 };
 
   return (
-    <div className={`monitor-card ${tallyClass}`}>
+    <div className={`monitor-card ${tallyClass}`} onContextMenu={onContextMenu}>
       <div className="monitor-stage">
         <div
           className="monitor-video-wrap"
@@ -62,6 +73,22 @@ export const CameraMonitor: React.FC<Props> = ({
             maxFps={maxFps}
             onTransportChange={handleTransportChange}
           />
+
+          {streamError && (
+            <div className="monitor-error-overlay" role="alert" onClick={(e) => e.stopPropagation()}>
+              <div className="monitor-error-title">
+                {telemetry?.stream_status.state === "reconnecting"
+                  ? `Source Offline (Retry #${telemetry.stream_status.attempt})`
+                  : "Video Source Error"}
+              </div>
+              <div className="monitor-error-msg">{streamError}</div>
+              {onEditCamera && (
+                <button type="button" className="btn small primary" onClick={onEditCamera}>
+                  Edit Camera Source…
+                </button>
+              )}
+            </div>
+          )}
 
           <svg className="monitor-overlay" viewBox="0 0 1000 562.5" preserveAspectRatio="none">
             {showGrid && (

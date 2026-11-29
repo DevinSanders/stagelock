@@ -11,6 +11,8 @@ use std::path::PathBuf;
 #[cfg(not(feature = "gst-native"))]
 use std::process::Child;
 use std::process::{Command, Stdio};
+#[cfg(not(feature = "gst-native"))]
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -81,10 +83,12 @@ pub fn discover_capture_devices() -> Vec<CaptureDeviceInfo> {
 }
 
 pub fn parse_device_monitor_output(raw: &str) -> Vec<CaptureDeviceInfo> {
-    let mut devices = Vec::new();
+    let mut devices: Vec<CaptureDeviceInfo> = Vec::new();
     let mut cur_name: Option<String> = None;
     let mut cur_path: Option<String> = None;
     let mut cur_api: Option<String> = None;
+    let mut cur_is_network = false;
+    let mut cur_is_deprecated_ks = false;
     let mut max_w: u32 = 1280;
     let mut max_h: u32 = 720;
 
@@ -92,18 +96,47 @@ pub fn parse_device_monitor_output(raw: &str) -> Vec<CaptureDeviceInfo> {
                  name: &mut Option<String>,
                  path: &mut Option<String>,
                  api: &mut Option<String>,
+                 is_network: &mut bool,
+                 is_deprecated_ks: &mut bool,
                  mw: &mut u32,
                  mh: &mut u32| {
+        let skip_network = *is_network;
+        let is_ks = *is_deprecated_ks;
+        *is_network = false;
+        *is_deprecated_ks = false;
+
         if let Some(n) = name.take() {
-            let id = path.take().unwrap_or_else(|| n.clone());
-            let api_str = api.take().unwrap_or_else(|| "system".to_string());
-            devices.push(CaptureDeviceInfo {
-                device_id: id,
-                name: n,
-                api: api_str,
-                max_width: *mw,
-                max_height: *mh,
+            let extracted_path = path.take();
+            let api_str = api.take().unwrap_or_else(|| {
+                if is_ks {
+                    "ksvideosrc".to_string()
+                } else {
+                    "system".to_string()
+                }
             });
+
+            if !skip_network {
+                let id = extracted_path.unwrap_or_else(|| n.clone());
+                let candidate = CaptureDeviceInfo {
+                    device_id: id,
+                    name: n,
+                    api: api_str,
+                    max_width: *mw,
+                    max_height: *mh,
+                };
+
+                // Deduplicate deprecated ksvideosrc vs preferred mediafoundation entries by name
+                if let Some(existing) = devices.iter_mut().find(|d| d.name == candidate.name) {
+                    if candidate.api == "mediafoundation" && existing.api != "mediafoundation" {
+                        *existing = candidate;
+                    }
+                } else {
+                    devices.push(candidate);
+                }
+            }
+        } else {
+            let _ = path.take();
+            let _ = api.take();
         }
         *mw = 1280;
         *mh = 720;
@@ -112,9 +145,26 @@ pub fn parse_device_monitor_output(raw: &str) -> Vec<CaptureDeviceInfo> {
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed == "Device found:" {
-            flush(&mut devices, &mut cur_name, &mut cur_path, &mut cur_api, &mut max_w, &mut max_h);
+            flush(
+                &mut devices,
+                &mut cur_name,
+                &mut cur_path,
+                &mut cur_api,
+                &mut cur_is_network,
+                &mut cur_is_deprecated_ks,
+                &mut max_w,
+                &mut max_h,
+            );
         } else if let Some(rest) = trimmed.strip_prefix("name  :") {
             cur_name = Some(rest.trim().to_string());
+        } else if let Some(rest) = trimmed.strip_prefix("class :") {
+            if rest.contains("Network") {
+                cur_is_network = true;
+            }
+        } else if trimmed.contains("application/x-ndi") || trimmed.contains("ndisrc ") {
+            cur_is_network = true;
+        } else if trimmed.contains("ksvideosrc ") {
+            cur_is_deprecated_ks = true;
         } else if let Some(rest) = trimmed.strip_prefix("device.path =") {
             cur_path = Some(rest.trim().to_string());
         } else if let Some(rest) = trimmed.strip_prefix("device.api =") {
@@ -128,8 +178,50 @@ pub fn parse_device_monitor_output(raw: &str) -> Vec<CaptureDeviceInfo> {
             }
         }
     }
-    flush(&mut devices, &mut cur_name, &mut cur_path, &mut cur_api, &mut max_w, &mut max_h);
+    flush(
+        &mut devices,
+        &mut cur_name,
+        &mut cur_path,
+        &mut cur_api,
+        &mut cur_is_network,
+        &mut cur_is_deprecated_ks,
+        &mut max_w,
+        &mut max_h,
+    );
+
+    // If MediaFoundation devices were detected on Windows, drop stray deprecated ksvideosrc-only entries
+    // whose device_id is just a duplicate/unusable KS name when MF is available.
+    if devices.iter().any(|d| d.api == "mediafoundation") {
+        devices.retain(|d| d.api != "ksvideosrc");
+    }
+
     devices
+}
+
+/// Convert raw GStreamer / Windows MediaFoundation error logs into concise, actionable UI hints.
+pub fn format_gst_error_hint(raw: &str) -> String {
+    let lower = raw.to_lowercase();
+    if lower.contains("0xc00d3704")
+        || lower.contains("already in use")
+        || lower.contains("lack of hardware resources")
+    {
+        return "USB camera is busy or already in use by another application (close it in vMix/OBS/Zoom or choose another source)."
+            .to_string();
+    }
+    if lower.contains("failed to start") || lower.contains("no such device") || lower.contains("not found") {
+        return "Unable to open capture device — verify the camera is connected and re-select it in Edit Camera."
+            .to_string();
+    }
+    if lower.contains("not-negotiated") || lower.contains("caps") {
+        return "Camera video format could not be negotiated — try lowering resolution/FPS or re-selecting the device."
+            .to_string();
+    }
+    let first_err = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("ERROR:") || l.contains("ERROR") || !l.is_empty())
+        .unwrap_or("Stream ended or timed out");
+    first_err.chars().take(180).collect()
 }
 
 fn extract_u32_prop(line: &str, key: &str) -> Option<u32> {
@@ -206,16 +298,22 @@ pub fn build_bgra_capture_pipeline(
         ),
         VideoSourceConfig::Usb { device_id, .. } => {
             #[cfg(target_os = "windows")]
-            let elem = if device_id.trim().is_empty() || device_id == "0" {
-                "mfvideosrc".to_string()
-            } else {
-                let escaped = device_id.replace('\\', "\\\\");
-                format!("mfvideosrc device-path=\"{escaped}\"")
+            let elem = {
+                let trimmed = device_id.trim();
+                if trimmed.is_empty() || trimmed == "0" {
+                    "mfvideosrc ! decodebin".to_string()
+                } else if trimmed.starts_with(r"\\") || trimmed.starts_with("@device:") {
+                    let escaped = trimmed.replace('\\', "\\\\");
+                    format!("mfvideosrc device-path=\"{escaped}\" ! decodebin")
+                } else {
+                    let escaped = trimmed.replace('"', "\\\"");
+                    format!("mfvideosrc device-name=\"{escaped}\" ! decodebin")
+                }
             };
             #[cfg(target_os = "macos")]
-            let elem = format!("avfvideosrc device-index={device_id}");
+            let elem = format!("avfvideosrc device-index={device_id} ! decodebin");
             #[cfg(target_os = "linux")]
-            let elem = format!("v4l2src device=\"{device_id}\"");
+            let elem = format!("v4l2src device=\"{device_id}\" ! decodebin");
 
             (elem, "GStreamer USB / MediaFoundation".to_string(), true)
         }
@@ -252,6 +350,9 @@ pub struct GstFrameSource {
     appsink: gstreamer_app::AppSink,
     #[cfg(not(feature = "gst-native"))]
     child: Child,
+    #[cfg(not(feature = "gst-native"))]
+    stderr_buf: Arc<Mutex<String>>,
+    last_error: Option<String>,
 }
 
 impl GstFrameSource {
@@ -284,9 +385,14 @@ impl GstFrameSource {
                 .downcast::<gstreamer_app::AppSink>()
                 .map_err(|_| anyhow!("sl_sink is not an AppSink"))?;
 
-            pipeline
-                .set_state(gstreamer::State::Playing)
-                .context("failed transitioning GStreamer pipeline to Playing")?;
+            if let Err(err) = pipeline.set_state(gstreamer::State::Playing) {
+                let bus_err = drain_bus_error(&pipeline);
+                let _ = pipeline.set_state(gstreamer::State::Null);
+                let msg = bus_err
+                    .map(|raw| format_gst_error_hint(&raw))
+                    .unwrap_or_else(|| format_gst_error_hint(&err.to_string()));
+                return Err(anyhow!(msg));
+            }
 
             Ok(Self {
                 width,
@@ -295,6 +401,7 @@ impl GstFrameSource {
                 hw_accelerated,
                 pipeline,
                 appsink,
+                last_error: None,
             })
         }
 
@@ -306,13 +413,25 @@ impl GstFrameSource {
             info!(pipeline = %full_spec, "Starting GStreamer bridge pipeline");
 
             let args = split_pipeline_args(&full_spec);
-            let child = Command::new(gst_launch)
+            let mut child = Command::new(gst_launch)
                 .arg("-q")
                 .args(&args)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .context("failed spawning gst-launch-1.0")?;
+
+            let stderr_buf = Arc::new(Mutex::new(String::new()));
+            if let Some(mut stderr) = child.stderr.take() {
+                let buf_clone = stderr_buf.clone();
+                std::thread::spawn(move || {
+                    let mut text = String::new();
+                    let _ = stderr.read_to_string(&mut text);
+                    if let Ok(mut guard) = buf_clone.lock() {
+                        *guard = text;
+                    }
+                });
+            }
 
             Ok(Self {
                 width,
@@ -320,27 +439,65 @@ impl GstFrameSource {
                 decoder_label,
                 hw_accelerated,
                 child,
+                stderr_buf,
+                last_error: None,
             })
         }
+    }
+
+    pub fn take_last_error(&mut self) -> Option<String> {
+        #[cfg(feature = "gst-native")]
+        {
+            if self.last_error.is_none() {
+                if let Some(raw) = drain_bus_error(&self.pipeline) {
+                    self.last_error = Some(format_gst_error_hint(&raw));
+                }
+            }
+        }
+        #[cfg(not(feature = "gst-native"))]
+        {
+            if self.last_error.is_none() {
+                if let Ok(guard) = self.stderr_buf.lock() {
+                    if !guard.trim().is_empty() {
+                        self.last_error = Some(format_gst_error_hint(&guard));
+                    }
+                }
+            }
+        }
+        self.last_error.take()
     }
 
     pub fn next_frame(&mut self) -> Option<CapturedFrame> {
         #[cfg(feature = "gst-native")]
         {
-            let sample = self
-                .appsink
-                .try_pull_sample(gstreamer::ClockTime::from_mseconds(250))?;
-            let buffer = sample.buffer()?;
-            let map = buffer.map_readable().ok()?;
-            let expected = (self.width * self.height * 4) as usize;
-            if map.len() < expected {
-                return None;
+            // Allow up to 1.5s for cold USB/RTSP startup frames while polling the bus every 150ms
+            // so genuine hardware/busy errors surface immediately instead of stalling.
+            for _ in 0..10 {
+                if let Some(raw) = drain_bus_error(&self.pipeline) {
+                    self.last_error = Some(format_gst_error_hint(&raw));
+                    return None;
+                }
+                if let Some(sample) = self
+                    .appsink
+                    .try_pull_sample(gstreamer::ClockTime::from_mseconds(150))
+                {
+                    let buffer = sample.buffer()?;
+                    let map = buffer.map_readable().ok()?;
+                    let expected = (self.width * self.height * 4) as usize;
+                    if map.len() < expected {
+                        return None;
+                    }
+                    return Some(CapturedFrame {
+                        width: self.width,
+                        height: self.height,
+                        bgra: map.as_slice()[..expected].to_vec(),
+                    });
+                }
+                if self.appsink.is_eos() {
+                    return None;
+                }
             }
-            Some(CapturedFrame {
-                width: self.width,
-                height: self.height,
-                bgra: map.as_slice()[..expected].to_vec(),
-            })
+            None
         }
 
         #[cfg(not(feature = "gst-native"))]
@@ -355,12 +512,32 @@ impl GstFrameSource {
                     bgra: buf,
                 }),
                 Err(err) => {
+                    let stderr_hint = self
+                        .stderr_buf
+                        .lock()
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format_gst_error_hint(&s));
+                    self.last_error = stderr_hint;
                     warn!("GStreamer bridge stream ended: {err}");
                     None
                 }
             }
         }
     }
+}
+
+#[cfg(feature = "gst-native")]
+fn drain_bus_error(pipeline: &gstreamer::Pipeline) -> Option<String> {
+    use gstreamer::prelude::*;
+    let bus = pipeline.bus()?;
+    while let Some(msg) = bus.pop() {
+        if let gstreamer::MessageView::Error(err) = msg.view() {
+            let debug = err.debug().unwrap_or_default();
+            return Some(format!("{} {}", err.error(), debug));
+        }
+    }
+    None
 }
 
 impl Drop for GstFrameSource {
@@ -532,5 +709,63 @@ Device found:
             let args = split_pipeline_args(r#"rtspsrc location="rtsp://a b/1" ! fdsink fd=1"#);
             assert_eq!(args, vec!["rtspsrc", "location=rtsp://a b/1", "!", "fdsink", "fd=1"]);
         }
+
+        // Plain USB camera name uses device-name on Windows
+        let named_usb = VideoSourceConfig::Usb {
+            device_id: "Cyt-FX4".into(),
+            device_name: "Cyt-FX4".into(),
+            width: 1280,
+            height: 720,
+            fps: 30,
+        };
+        let (usb_spec, _, _) =
+            build_bgra_capture_pipeline(&named_usb, &HardwareAccelBackend::SoftwareCpu, 1280, 720, 30)
+                .unwrap();
+        assert!(usb_spec.contains("decodebin"));
+        #[cfg(target_os = "windows")]
+        assert!(usb_spec.contains("device-name=\"Cyt-FX4\""));
+    }
+
+    #[test]
+    fn filters_ndi_network_and_prefers_mediafoundation_over_deprecated_ksvideosrc() {
+        let sample = r#"
+Device found:
+
+	name  : Cyt-FX4
+	class : Video/Source
+	caps  : video/x-raw, format=YUY2, width=1920, height=1080, framerate=60/1
+	gst-launch-1.0 ksvideosrc device-path='\\?\usb#ks' ! ...
+
+Device found:
+
+	name  : STUDIO (vMix - Output 1)
+	class : Source/Audio/Video/Network
+	caps  : application/x-ndi
+	gst-launch-1.0 ndisrc ndi-name='STUDIO (vMix - Output 1)' ! ...
+
+Device found:
+
+	name  : Cyt-FX4
+	class : Source/Video
+	caps  : video/x-raw, format=YUY2, width=1920, height=1080, framerate=60/1
+	properties:
+		device.api = mediafoundation
+		device.path = \\?\usb#vid_04b4&pid_00f9#{e5323777}\global
+		device.name = Cyt-FX4
+"#;
+        let devs = parse_device_monitor_output(sample);
+        assert_eq!(devs.len(), 1, "must drop NDI network stream and ksvideosrc duplicate");
+        assert_eq!(devs[0].name, "Cyt-FX4");
+        assert_eq!(devs[0].api, "mediafoundation");
+        assert_eq!(devs[0].device_id, r"\\?\usb#vid_04b4&pid_00f9#{e5323777}\global");
+    }
+
+    #[test]
+    fn formats_actionable_gst_error_hints_for_busy_missing_and_caps_failures() {
+        assert!(format_gst_error_hint("MediaFoundation call failed: 0xc00d3704, Lack of hardware resources")
+            .contains("already in use"));
+        assert!(format_gst_error_hint("Failed to start capture").contains("Unable to open capture device"));
+        assert!(format_gst_error_hint("reason not-negotiated (-4)").contains("format could not be negotiated"));
+        assert!(format_gst_error_hint("ERROR: custom pipeline fault\ndetails").contains("custom pipeline fault"));
     }
 }

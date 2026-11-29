@@ -52,9 +52,10 @@ describe("api client (happy paths & HTTP failure paths)", () => {
     await api.updateStreamDeckConfig({ direct_hid_enabled: false, brightness: 80 });
     await api.triggerStreamDeckAction({ type: "toggle_auto_track", camera_index: 0 });
     await api.getButtonsConfig();
+    await api.updateCamera("cam1", {} as never);
     await api.updateButtonsConfig({ enabled: false, base_url: "http://127.0.0.1:8000", api_key: "" });
 
-    expect(fetchMock).toHaveBeenCalledTimes(30);
+    expect(fetchMock).toHaveBeenCalledTimes(31);
   });
 
   it("throws informative Error on HTTP 404 / 502 and network failures", async () => {

@@ -54,9 +54,26 @@ describe("RemoteAccessModal (QR code, multi-NIC selector, clipboard happy & fail
       value: { writeText: vi.fn().mockRejectedValue(new Error("permission denied")) },
     });
 
-    render(<RemoteAccessModal onClose={vi.fn()} />);
+    const onClose = vi.fn();
+    const { container } = render(<RemoteAccessModal onClose={onClose} />);
     await waitFor(() => expect(screen.getByDisplayValue("http://127.0.0.1:8765")).toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     expect(screen.getByRole("button", { name: "Copy" })).toBeInTheDocument();
+
+    // Dragging mouse out from inside modal to backdrop does NOT close modal
+    const backdrop = container.querySelector(".modal-backdrop") as HTMLElement;
+    const modal = container.querySelector(".modal") as HTMLElement;
+    fireEvent.mouseDown(modal);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Clicking directly on backdrop closes cleanly
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Escape key closes cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(2);
   });
 });

@@ -89,6 +89,8 @@ export const api = {
   listCameras: () => req<CameraConfig[]>("/api/v1/cameras"),
   createCamera: (cam: CameraConfig) =>
     req<CameraConfig>("/api/v1/cameras", { method: "POST", body: JSON.stringify(cam) }),
+  updateCamera: (id: string, cam: CameraConfig) =>
+    req<CameraConfig>(`/api/v1/cameras/${id}`, { method: "PUT", body: JSON.stringify(cam) }),
   deleteCamera: (id: string) => req<void>(`/api/v1/cameras/${id}`, { method: "DELETE" }),
   updateNdiOutput: (id: string, ndi: NdiOutputConfig) =>
     req<CameraConfig>(`/api/v1/cameras/${id}/ndi-output`, { method: "PUT", body: JSON.stringify(ndi) }),

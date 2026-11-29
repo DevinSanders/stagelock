@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { api, IS_ELECTRON, mjpegStreamUrl, telemetryWsUrl } from "./api";
 import { AddCameraModal } from "./components/AddCameraModal";
 import { CameraMonitor } from "./components/CameraMonitor";
+import { ContextMenu, type ContextMenuItem } from "./components/ContextMenu";
 import { IntegrationsPanel } from "./components/IntegrationsPanel";
 import { PtzJoystick } from "./components/PtzJoystick";
 import { RemoteAccessModal } from "./components/RemoteAccessModal";
@@ -49,8 +50,15 @@ export const App: React.FC = () => {
   const [showGrid, setShowGrid] = useState(true);
   const [showSkeleton, setShowSkeleton] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
+  const [editingCamera, setEditingCamera] = useState<CameraConfig | null>(null);
   const [showRemoteModal, setShowRemoteModal] = useState(false);
   const [showSetupModal, setShowSetupModal] = useState(false);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    title: string;
+    items: ContextMenuItem[];
+  } | null>(null);
   const [calibrating, setCalibrating] = useState(false);
   const [calReport, setCalReport] = useState<CalibrationReport | null>(null);
   const [calError, setCalError] = useState<string | null>(null);
@@ -151,6 +159,118 @@ export const App: React.FC = () => {
     await api.updateNdiOutput(selectedCamera.id, next);
   };
 
+  const removeCameraById = async (camId: string) => {
+    await api.deleteCamera(camId);
+    await loadCameras();
+  };
+
+  const openAddCamera = () => {
+    setEditingCamera(null);
+    setShowAddModal(true);
+  };
+
+  const openEditCamera = (cam: CameraConfig) => {
+    setSelectedId(cam.id);
+    setEditingCamera(cam);
+    setShowAddModal(true);
+  };
+
+  const openCameraContextMenu = (e: React.MouseEvent, cam: CameraConfig) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedId(cam.id);
+    const hasPtz = cam.ptz.protocol !== "none";
+    const items: ContextMenuItem[] = [
+      {
+        id: "edit",
+        label: "Edit Camera Settings…",
+        onSelect: () => openEditCamera(cam),
+      },
+      {
+        id: "toggle-track",
+        label: cam.framing.auto_track_enabled ? "Pause Auto-Tracking" : "Enable Auto-Tracking",
+        onSelect: () => {
+          const next = { ...cam.framing, auto_track_enabled: !cam.framing.auto_track_enabled };
+          patchCameraLocal({ ...cam, framing: next });
+          void api.updateFraming(cam.id, next);
+        },
+      },
+      {
+        id: "clear-lock",
+        label: "Clear Subject Lock",
+        onSelect: () => void api.selectSubject(cam.id, { clear: true }),
+      },
+      {
+        id: "toggle-ndi",
+        label: cam.ndi_output.enabled ? "Disable NDI® Output" : "Enable NDI® Output",
+        onSelect: () => {
+          const next = { ...cam.ndi_output, enabled: !cam.ndi_output.enabled };
+          patchCameraLocal({ ...cam, ndi_output: next });
+          void api.updateNdiOutput(cam.id, next);
+        },
+      },
+    ];
+
+    if (hasPtz) {
+      items.push(
+        { id: "div-ptz", divider: true },
+        {
+          id: "one-push-af",
+          label: "Trigger One-Push Auto-Focus",
+          onSelect: () => void api.ptzFocus(cam.id, { action: "one_push" }),
+        },
+        ...cam.presets.slice(0, 3).map((p) => ({
+          id: `preset-${p.slot}`,
+          label: `Recall Preset ${p.slot} (${p.name})`,
+          onSelect: () => void api.ptzPreset(cam.id, "recall", p.slot),
+        }))
+      );
+    }
+
+    items.push(
+      { id: "div-danger", divider: true },
+      {
+        id: "remove",
+        label: "Remove Camera",
+        danger: true,
+        onSelect: () => void removeCameraById(cam.id),
+      }
+    );
+
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      title: `${cam.name} · ${cam.source.kind.toUpperCase()}`,
+      items,
+    });
+  };
+
+  const handleWorkspaceContextMenu = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest("input, textarea, select, [contenteditable='true']")) {
+      return;
+    }
+    e.preventDefault();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      title: "StageLock Studio",
+      items: [
+        { id: "add-cam", label: "+ Add Video Source / Camera…", onSelect: openAddCamera },
+        ...(selectedCamera
+          ? [{ id: "edit-active", label: `Edit "${selectedCamera.name}"…`, onSelect: () => openEditCamera(selectedCamera) }]
+          : []),
+        { id: "div-view", divider: true },
+        { id: "guides", label: showGrid ? "Hide Rule-of-Thirds Guides" : "Show Rule-of-Thirds Guides", onSelect: () => setShowGrid((g) => !g) },
+        { id: "pose", label: showSkeleton ? "Hide Pose Skeleton" : "Show Pose Skeleton", onSelect: () => setShowSkeleton((s) => !s) },
+        { id: "div-tools", divider: true },
+        { id: "remote", label: "Remote Control QR / PWA…", onSelect: () => setShowRemoteModal(true) },
+        { id: "setup", label: "System Readiness & Discovery…", onSelect: () => setShowSetupModal(true) },
+        { id: "refresh", label: "Refresh Cameras", onSelect: () => void loadCameras() },
+      ],
+    });
+  };
+
   const gpuLabel = capabilities?.gpu_names?.[0]
     ? `${capabilities.gpu_names[0]} · ${capabilities.decode_backend.replace(/_/g, " ").toUpperCase()}`
     : capabilities?.decode_backend ?? "Probing GPU...";
@@ -170,15 +290,28 @@ export const App: React.FC = () => {
                 setTab("tracking");
               }
             }}
+            onContextMenu={(e) => openCameraContextMenu(e, cam)}
           >
             <div className="cam-tile-video">
               <img src={mjpegStreamUrl(cam.id, thumbFps)} alt={cam.name} draggable={false} />
             </div>
             <div className="cam-tile-meta">
               <span className="cam-tile-title">{cam.name}</span>
-              <div style={{ display: "flex", gap: 4 }}>
+              <div className="cam-tile-actions">
                 {t?.ndi_output_active && <span className="badge-mini ndi">NDI</span>}
                 {cam.framing.auto_track_enabled && <span className="badge-mini track">AI</span>}
+                <button
+                  type="button"
+                  className="tile-icon-btn"
+                  title={`Edit ${cam.name}`}
+                  aria-label={`Edit ${cam.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openEditCamera(cam);
+                  }}
+                >
+                  Edit
+                </button>
               </div>
             </div>
           </div>
@@ -188,7 +321,7 @@ export const App: React.FC = () => {
   );
 
   return (
-    <div className={`app-shell ${isCompact ? "is-compact" : ""}`}>
+    <div className={`app-shell ${isCompact ? "is-compact" : ""}`} onContextMenu={handleWorkspaceContextMenu}>
       <header className="topbar">
         <div className="brand">
           <img src="/icon.svg" alt="StageLock" className="brand-logo" />
@@ -220,7 +353,7 @@ export const App: React.FC = () => {
           <button className="btn small hide-xs" onClick={() => setShowSetupModal(true)}>
             Setup
           </button>
-          <button className="btn primary small" onClick={() => setShowAddModal(true)}>
+          <button className="btn primary small" onClick={openAddCamera}>
             + Cam
           </button>
         </div>
@@ -238,6 +371,8 @@ export const App: React.FC = () => {
               onSelectPoint={(norm_x, norm_y) => {
                 void api.selectSubject(selectedCamera.id, { norm_x, norm_y });
               }}
+              onEditCamera={() => openEditCamera(selectedCamera)}
+              onContextMenu={(e) => openCameraContextMenu(e, selectedCamera)}
             />
           ) : (
             <div className="monitor-card" style={{ color: "#64748b", padding: 24, textAlign: "center" }}>
@@ -256,6 +391,7 @@ export const App: React.FC = () => {
                     key={cam.id}
                     className={`cam-pill-btn ${active ? "active" : ""} ${t?.tally === "program" ? "tally-program" : ""}`}
                     onClick={() => setSelectedId(cam.id)}
+                    onContextMenu={(e) => openCameraContextMenu(e, cam)}
                   >
                     <span className="cam-pill-name">{cam.name}</span>
                     {cam.framing.auto_track_enabled && <span className="badge-mini track">AI</span>}
@@ -270,6 +406,32 @@ export const App: React.FC = () => {
         </section>
 
         <aside className="inspector">
+          {selectedCamera && (
+            <div className="inspector-cam-bar">
+              <div className="inspector-cam-info">
+                <span className="inspector-cam-name">{selectedCamera.name}</span>
+                <span className="inspector-cam-meta">
+                  {selectedCamera.source.kind.replace(/_/g, " ")} · PTZ: {selectedCamera.ptz.protocol.replace(/_/g, " ")}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => openEditCamera(selectedCamera)}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className="btn danger small"
+                  onClick={() => void removeCameraById(selectedCamera.id)}
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          )}
           {!isCompact && (
             <div className="tabs tabs-4">
               <button className={`tab-btn ${tab === "tracking" ? "active" : ""}`} onClick={() => setTab("tracking")}>
@@ -802,11 +964,24 @@ export const App: React.FC = () => {
 
       {showAddModal && (
         <AddCameraModal
-          onClose={() => setShowAddModal(false)}
-          onCreate={async (cam) => {
-            const created = await api.createCamera(cam);
-            await loadCameras();
-            setSelectedId(created.id);
+          initialCamera={editingCamera}
+          onClose={() => {
+            setShowAddModal(false);
+            setEditingCamera(null);
+          }}
+          onSave={async (cam, isEdit) => {
+            if (isEdit) {
+              const updated = await api.updateCamera(cam.id, cam);
+              patchCameraLocal(updated);
+              await loadCameras();
+            } else {
+              const created = await api.createCamera(cam);
+              await loadCameras();
+              setSelectedId(created.id);
+            }
+          }}
+          onDelete={async (cam) => {
+            await removeCameraById(cam.id);
           }}
         />
       )}
@@ -818,7 +993,17 @@ export const App: React.FC = () => {
           capabilities={capabilities}
           visionStatus={visionStatus}
           onClose={() => setShowSetupModal(false)}
-          onOpenAddCamera={() => setShowAddModal(true)}
+          onOpenAddCamera={openAddCamera}
+        />
+      )}
+
+      {contextMenu && (
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          title={contextMenu.title}
+          items={contextMenu.items}
+          onClose={() => setContextMenu(null)}
         />
       )}
     </div>

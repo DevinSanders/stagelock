@@ -281,6 +281,85 @@ describe("App end-to-end user workflows (Desktop Studio & Mobile PWA, happy & fa
     fireEvent.click(screen.getByRole("button", { name: "Remove Camera Source" }));
     await waitFor(() => expect(deleteCam).toHaveBeenCalledWith("cam-1"));
 
+    // Program-specific context menu: right-clicking monitor & multiview tiles covers all Camera Context Menu actions
+    const updateCam = vi.spyOn(api, "updateCamera").mockImplementation(async (_id, cam) => cam);
+    const monitorEl = document.querySelector(".monitor-card") as HTMLElement;
+    const openCamMenu = () => fireEvent.contextMenu(monitorEl, { clientX: 180, clientY: 160 });
+
+    openCamMenu();
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Edit Camera Settings/i }));
+    expect(screen.getByText(/Edit Camera — Cam 1 — Stage/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(updateCam).toHaveBeenCalledTimes(1));
+
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Auto-Tracking/i }));
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Clear Subject Lock/i }));
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /NDI® Output/i }));
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Trigger One-Push Auto-Focus/i }));
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Recall Preset 1/i }));
+    openCamMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Remove Camera/i }));
+
+    // Multiview tile Edit button & right-click + Persistent inspector bar Edit & Remove buttons
+    const camTile = document.querySelector(".cam-tile") as HTMLElement;
+    fireEvent.contextMenu(camTile, { clientX: 200, clientY: 400 });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit Cam 1 — Stage" }));
+    expect(screen.getByText(/Edit Camera — Cam 1 — Stage/i)).toBeInTheDocument();
+    // Delete from inside Edit modal
+    fireEvent.click(screen.getByRole("button", { name: "Remove Camera" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm Remove Camera" }));
+    await waitFor(() => expect(deleteCam).toHaveBeenCalledWith("cam-1"));
+
+    // Persistent inspector bar Edit & Remove buttons
+    const inspectorBar = document.querySelector(".inspector-cam-bar") as HTMLElement;
+    const barButtons = inspectorBar.querySelectorAll("button");
+    fireEvent.click(barButtons[0]); // Edit
+    expect(screen.getByText(/Edit Camera —/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(barButtons[1]); // Remove
+
+    // Right-clicking studio workspace covers all StageLock Studio context menu actions
+    const openStudioMenu = () =>
+      fireEvent.contextMenu(document.querySelector(".topbar") as HTMLElement, { clientX: 120, clientY: 20 });
+
+    openStudioMenu();
+    expect(screen.getByText("StageLock Studio")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Add Video Source/i }));
+    expect(screen.getByText(/Add Video Source \/ PTZ Camera/i)).toBeInTheDocument();
+    // Right-clicking inside text <input> preserves native browser context menu (not prevented)
+    const camNameInput = screen.getByDisplayValue("Camera 3");
+    const inputCtx = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+    camNameInput.dispatchEvent(inputCtx);
+    expect(inputCtx.defaultPrevented).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Edit "Cam 1 — Stage"/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Rule-of-Thirds Guides/i }));
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Pose Skeleton/i }));
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Remote Control QR/i }));
+    await waitFor(() => expect(screen.getByText(/Remote Control PWA/i)).toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /System Readiness/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    openStudioMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: /Refresh Cameras/i }));
+
     // WebSocket disconnect & error triggers Reconnecting state cleanly
     act(() => {
       ws.onerror?.();

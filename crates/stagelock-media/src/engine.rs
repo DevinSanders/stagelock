@@ -464,11 +464,13 @@ fn run_camera_worker_loop(
             })
     });
 
+    let mut last_gst_error: Option<String> = None;
     let mut gst_source: Option<GstFrameSource> = if use_gst {
         match GstFrameSource::start(&initial.source, &decode_backend, width, height, fps) {
             Ok(src) => Some(src),
             Err(err) => {
                 warn!(camera = %initial.name, "GStreamer ingest start failed (will retry): {err}");
+                last_gst_error = Some(err.to_string());
                 None
             }
         }
@@ -558,9 +560,11 @@ fn run_camera_worker_loop(
                     match GstFrameSource::start(&cfg.source, &decode_backend, width, height, fps) {
                         Ok(src) => {
                             reconnect_attempt = 0;
+                            last_gst_error = None;
                             gst_source = Some(src);
                         }
                         Err(err) => {
+                            last_gst_error = Some(err.to_string());
                             stream_status_override = Some(CameraStreamStatus::Reconnecting {
                                 attempt: reconnect_attempt,
                                 last_error: err.to_string(),
@@ -575,22 +579,37 @@ fn run_camera_worker_loop(
                     width = captured.width;
                     height = captured.height;
                     frame_buf = captured.bgra;
+                    last_gst_error = None;
                     (None, src.decoder_label.clone(), src.hw_accelerated)
                 } else {
-                    warn!(camera = %cfg.name, "Live GStreamer feed disconnected; scheduling reconnect");
+                    let err_msg = src
+                        .take_last_error()
+                        .unwrap_or_else(|| "Stream ended or timed out".to_string());
+                    warn!(camera = %cfg.name, error = %err_msg, "Live GStreamer feed disconnected; scheduling reconnect");
+                    last_gst_error = Some(err_msg.clone());
                     gst_source = None;
                     stream_status_override = Some(CameraStreamStatus::Reconnecting {
                         attempt: reconnect_attempt.saturating_add(1),
-                        last_error: "Stream ended or timed out".to_string(),
+                        last_error: err_msg,
                     });
                     (None, "Reconnecting...".to_string(), false)
                 }
             } else {
                 let (anchor_x, anchor_y) = compute_target_anchor(cfg.framing.preset, cfg.framing.rule_of_thirds);
+                let status = stream_status_override.unwrap_or_else(|| {
+                    if let Some(ref err_msg) = last_gst_error {
+                        CameraStreamStatus::Reconnecting {
+                            attempt: reconnect_attempt.max(1),
+                            last_error: err_msg.clone(),
+                        }
+                    } else {
+                        CameraStreamStatus::Connecting
+                    }
+                });
                 let _ = telemetry_tx.send(CameraTelemetry {
                     camera_id: cfg.id,
                     timestamp_ms: Utc::now().timestamp_millis(),
-                    stream_status: stream_status_override.unwrap_or(CameraStreamStatus::Connecting),
+                    stream_status: status,
                     ndi_output_active: active_ndi_sender.is_some(),
                     tally,
                     tracking_state: TrackingState::Idle,
