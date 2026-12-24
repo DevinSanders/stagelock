@@ -28,6 +28,7 @@ pub struct CameraVisionPipeline {
     tracker: BotSortTracker,
     fallback_detector: FallbackSubjectDetector,
     pending_click_seed: Option<(f32, f32)>,
+    pending_sync_track_id: Option<u64>,
 }
 
 impl CameraVisionPipeline {
@@ -43,6 +44,7 @@ impl CameraVisionPipeline {
             tracker: BotSortTracker::new(),
             fallback_detector: FallbackSubjectDetector::new(),
             pending_click_seed: None,
+            pending_sync_track_id: None,
         }
     }
 
@@ -51,20 +53,28 @@ impl CameraVisionPipeline {
     }
 
     pub fn lock_track(&mut self, track_id: u64) -> Option<u64> {
-        self.pending_click_seed = None;
-        self.tracker.lock_track(track_id)
+        let locked = self.tracker.lock_track(track_id);
+        if let Some(id) = locked {
+            self.pending_sync_track_id = Some(id);
+            self.pending_click_seed = None;
+        }
+        locked
     }
 
     pub fn lock_at_point(&mut self, norm_x: f32, norm_y: f32) -> Option<u64> {
         if let Some(tid) = self.tracker.lock_at_point(norm_x, norm_y) {
+            self.pending_sync_track_id = Some(tid);
             self.pending_click_seed = None;
             return Some(tid);
         }
+        self.fallback_detector.clear_click_target();
+        self.pending_sync_track_id = None;
         self.pending_click_seed = Some((norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0)));
         None
     }
 
     pub fn clear_lock(&mut self) {
+        self.pending_sync_track_id = None;
         self.pending_click_seed = None;
         self.fallback_detector.clear_click_target();
         self.tracker.clear_lock();
@@ -85,6 +95,7 @@ impl CameraVisionPipeline {
 
         // Camera Motion Compensation estimated early so fallback click-tracker can compensate camera pan/tilt
         let pending_seed = self.pending_click_seed.take();
+        let pending_sync = self.pending_sync_track_id.take();
         let (cmc_dx, cmc_dy, mut dets, seeded_lock_box) = if self.engine.has_neural_detector() {
             let d = self.engine.detect_persons(bgra, width, height);
             let fg: Vec<_> = d.iter().map(|x| x.bbox).collect();
@@ -96,12 +107,31 @@ impl CameraVisionPipeline {
             (dx, dy, s, None)
         } else {
             let (dx, dy) = self.cmc.estimate_shift(bgra, width, height, &[]);
+            if let Some(tid) = pending_sync {
+                if let Some(bbox) = self.tracker.track_bbox(tid) {
+                    let _ = self.fallback_detector.seed_from_bbox(bgra, width, height, bbox);
+                }
+            }
             if let Some((sx, sy)) = pending_seed {
-                let seed_det = self
+                let mut combined = Vec::new();
+                if let Some(seed_det) = self
                     .fallback_detector
-                    .seed_click_target(bgra, width, height, sx, sy);
-                let d = seed_det.into_iter().collect::<Vec<_>>();
-                (dx, dy, d, Some((sx, sy)))
+                    .seed_click_target(bgra, width, height, sx, sy)
+                {
+                    let seed_box = seed_det.bbox;
+                    combined.push(seed_det);
+                    // Preserve other non-overlapping moving targets on screen
+                    for extra in self.fallback_detector.detect(bgra, width, height, dx, dy) {
+                        let ex_cx = extra.bbox.x + extra.bbox.width * 0.5;
+                        let ex_cy = extra.bbox.y + extra.bbox.height * 0.5;
+                        let s_cx = seed_box.x + seed_box.width * 0.5;
+                        let s_cy = seed_box.y + seed_box.height * 0.5;
+                        if (ex_cx - s_cx).hypot(ex_cy - s_cy) > 0.12 && combined.len() < 4 {
+                            combined.push(extra);
+                        }
+                    }
+                }
+                (dx, dy, combined, Some((sx, sy)))
             } else {
                 let d = self.fallback_detector.detect(bgra, width, height, dx, dy);
                 (dx, dy, d, None)
@@ -214,10 +244,20 @@ mod tests {
 
         // Click-to-track seeding on empty track list works seamlessly on real-camera frames without ONNX
         let mut click_pipe = CameraVisionPipeline::new_default();
-        assert!(click_pipe.lock_at_point(0.40, 0.45).is_none());
+        assert!(click_pipe.lock_at_point(0.25, 0.45).is_none());
         let seeded = click_pipe.process_frame(&frame, w, h, true, None);
         assert_eq!(seeded.tracking_state, TrackingState::Locked);
-        assert!(seeded.locked_track_id.is_some());
+        let id_a = seeded.locked_track_id.expect("target A should lock");
+        let box_a = click_pipe.fallback_detector.click_target_bbox().unwrap();
+
+        // Switching lock to Target B transfers fallback visual lock to Target B
+        assert!(click_pipe.lock_at_point(0.75, 0.50).is_none());
+        let switched = click_pipe.process_frame(&frame, w, h, true, None);
+        assert_eq!(switched.tracking_state, TrackingState::Locked);
+        let id_b = switched.locked_track_id.expect("target B should lock");
+        assert_ne!(id_a, id_b);
+        let box_b = click_pipe.fallback_detector.click_target_bbox().unwrap();
+        assert!(box_b.x > box_a.x, "fallback tracker must transfer to target B's region");
         click_pipe.clear_lock();
     }
 }

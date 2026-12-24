@@ -72,6 +72,9 @@ impl TrackingSupervisor {
             let mut controller = CameraTrackingController::new(initial_calibration);
             let mut safety_ticker = tokio::time::interval(Duration::from_millis(100));
             let mut last_tick = Instant::now();
+            let mut last_ptz_send = Instant::now() - Duration::from_secs(1);
+            let mut last_sent_pt: (f32, f32) = (0.0, 0.0);
+            let mut last_sent_zoom: f32 = 0.0;
             let mut subscribed_telem: Option<tokio::sync::watch::Receiver<stagelock_core::CameraTelemetry>> =
                 media.get_handle(camera_id).await.map(|h| h.telemetry_rx);
 
@@ -163,11 +166,40 @@ impl TrackingSupervisor {
                 if let Some(driver) = ptz.get(camera_id).await {
                     if out.should_send_ptz {
                         let v = out.ptz_velocity;
-                        if v.pan.abs() < 1e-3 && v.tilt.abs() < 1e-3 && v.zoom.abs() < 1e-3 {
+                        let is_full_stop =
+                            v.pan.abs() < 1e-3 && v.tilt.abs() < 1e-3 && v.zoom.abs() < 1e-3;
+                        if is_full_stop {
                             let _ = driver.stop().await;
+                            last_sent_pt = (0.0, 0.0);
+                            last_sent_zoom = 0.0;
+                            last_ptz_send = now;
                         } else {
-                            let _ = driver.pan_tilt_speed(v.pan, v.tilt).await;
-                            let _ = driver.zoom_speed(v.zoom).await;
+                            let pt_now_zero = v.pan.abs() < 1e-3 && v.tilt.abs() < 1e-3;
+                            let pt_was_zero =
+                                last_sent_pt.0.abs() < 1e-3 && last_sent_pt.1.abs() < 1e-3;
+                            let z_now_zero = v.zoom.abs() < 1e-3;
+                            let z_was_zero = last_sent_zoom.abs() < 1e-3;
+                            let edge = (pt_now_zero != pt_was_zero) || (z_now_zero != z_was_zero);
+
+                            if edge || now.duration_since(last_ptz_send) >= Duration::from_millis(55)
+                            {
+                                let pt_changed = (v.pan - last_sent_pt.0).abs() > 0.015
+                                    || (v.tilt - last_sent_pt.1).abs() > 0.015
+                                    || (pt_now_zero != pt_was_zero);
+                                let z_changed = (v.zoom - last_sent_zoom).abs() > 0.015
+                                    || (z_now_zero != z_was_zero);
+
+                                if pt_changed {
+                                    let _ = driver.pan_tilt_speed(v.pan, v.tilt).await;
+                                    last_sent_pt = (v.pan, v.tilt);
+                                    last_ptz_send = now;
+                                }
+                                if z_changed {
+                                    let _ = driver.zoom_speed(v.zoom).await;
+                                    last_sent_zoom = v.zoom;
+                                    last_ptz_send = now;
+                                }
+                            }
                         }
                     }
 

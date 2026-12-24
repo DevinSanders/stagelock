@@ -162,8 +162,12 @@ impl BotSortTracker {
             locked: None,
             max_track_age: 45,
             occlusion_hold_frames: 75, // ~2.5s at 30fps
-            reid_reacquire_threshold: 0.78,
+            reid_reacquire_threshold: 0.84,
         }
+    }
+
+    pub fn track_bbox(&self, track_id: u64) -> Option<NormalizedRect> {
+        self.tracks.iter().find(|t| t.id == track_id).map(|t| t.bbox())
     }
 
     pub fn clear_lock(&mut self) {
@@ -185,7 +189,8 @@ impl BotSortTracker {
     }
 
     pub fn lock_at_point(&mut self, norm_x: f32, norm_y: f32) -> Option<u64> {
-        // Prefer smallest bounding box containing the click/tap point for tight selection
+        // Among visible tracks containing the click/tap point, pick the one whose center is closest
+        // (with bounding-box area as a tie-breaker) so overlapping targets lock predictably.
         let chosen = self
             .tracks
             .iter()
@@ -198,9 +203,9 @@ impl BotSortTracker {
                     && norm_y <= b.y + b.height
             })
             .min_by(|a, b| {
-                let area_a = a.w * a.h;
-                let area_b = b.w * b.h;
-                area_a.total_cmp(&area_b)
+                let da = (a.cx - norm_x).hypot(a.cy - norm_y);
+                let db = (b.cx - norm_x).hypot(b.cy - norm_y);
+                da.total_cmp(&db).then_with(|| (a.w * a.h).total_cmp(&(b.w * b.h)))
             })
             .map(|t| t.id)?;
 

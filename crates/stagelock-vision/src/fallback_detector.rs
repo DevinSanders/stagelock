@@ -1,7 +1,8 @@
 //! Pure-Rust zero-dependency fallback detector & click-to-track appearance localizer.
 //!
-//! Ensures live USB/NDI/RTSP cameras produce usable subject detections and interactive
-//! click-to-track lock even when optional ONNX neural detector weights are not installed.
+//! Ensures live USB/NDI/RTSP cameras produce usable subject detections, multi-target separation,
+//! overlap-frozen identity lock, and multi-scale zoom tracking even when optional ONNX neural
+//! detector weights are not installed.
 
 use std::collections::VecDeque;
 
@@ -21,16 +22,27 @@ const MAX_DETECTIONS: usize = 4;
 
 struct ClickTarget {
     bbox: NormalizedRect,
-    template: AppearanceEmbedding,
+    /// Immutable appearance anchor captured when the operator locked this target.
+    anchor_template: AppearanceEmbedding,
+    /// Slowly adapted live appearance updated ONLY while cleanly isolated (no overlapping bystanders).
+    live_template: AppearanceEmbedding,
 }
 
-/// Adaptive foreground motion detector + click-seeded Spatial HSV target localizer.
+impl ClickTarget {
+    fn similarity(&self, emb: &AppearanceEmbedding) -> f32 {
+        0.60 * self.anchor_template.cosine_similarity(emb)
+            + 0.40 * self.live_template.cosine_similarity(emb)
+    }
+}
+
+/// Adaptive foreground motion detector + click-seeded Spatial HSV multi-scale target localizer.
 pub struct FallbackSubjectDetector {
     bg_luma: Vec<f32>,
     initialized: bool,
     cur_luma: Vec<f32>,
     fg_mask: Vec<bool>,
     visited: Vec<bool>,
+    last_motion_boxes: Vec<NormalizedRect>,
     click_target: Option<ClickTarget>,
 }
 
@@ -48,6 +60,7 @@ impl FallbackSubjectDetector {
             cur_luma: vec![0.0; GRID_LEN],
             fg_mask: vec![false; GRID_LEN],
             visited: vec![false; GRID_LEN],
+            last_motion_boxes: Vec::new(),
             click_target: None,
         }
     }
@@ -60,7 +73,39 @@ impl FallbackSubjectDetector {
         self.click_target.is_some()
     }
 
-    /// Seed a visual target box centered on `(norm_x, norm_y)` using Spatial HSV appearance.
+    pub fn click_target_bbox(&self) -> Option<NormalizedRect> {
+        self.click_target.as_ref().map(|t| t.bbox)
+    }
+
+    /// Seed or transfer visual click-tracking directly from a known track bounding box.
+    pub fn seed_from_bbox(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bbox: NormalizedRect,
+    ) -> Option<RawDetection> {
+        if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+            return None;
+        }
+        let clamped = clamp_box(bbox, 0.08, 0.85, 0.16, 0.96);
+        let template = extract_spatial_hsv_descriptor(bgra, width, height, &clamped);
+        self.click_target = Some(ClickTarget {
+            bbox: clamped,
+            anchor_template: template.clone(),
+            live_template: template.clone(),
+        });
+        Some(RawDetection {
+            bbox: clamped,
+            confidence: 0.90,
+            keypoints: Vec::new(),
+            embedding: Some(template),
+        })
+    }
+
+    /// Seed a visual target box around `(norm_x, norm_y)`:
+    /// prefers an active motion box containing the click point, otherwise runs a fast
+    /// local color-similarity region probe (falling back to `0.20 × 0.38`).
     pub fn seed_click_target(
         &mut self,
         bgra: &[u8],
@@ -72,25 +117,26 @@ impl FallbackSubjectDetector {
         if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
             return None;
         }
-        let bw = 0.20_f32;
-        let bh = 0.38_f32;
-        let bbox = NormalizedRect {
-            x: (norm_x - bw * 0.5).clamp(0.0, 1.0 - bw),
-            y: (norm_y - bh * 0.5).clamp(0.0, 1.0 - bh),
-            width: bw,
-            height: bh,
-        };
-        let template = extract_spatial_hsv_descriptor(bgra, width, height, &bbox);
-        self.click_target = Some(ClickTarget {
-            bbox,
-            template: template.clone(),
-        });
-        Some(RawDetection {
-            bbox,
-            confidence: 0.90,
-            keypoints: Vec::new(),
-            embedding: Some(template),
-        })
+
+        let chosen = self
+            .last_motion_boxes
+            .iter()
+            .filter(|b| {
+                norm_x >= b.x
+                    && norm_x <= b.x + b.width
+                    && norm_y >= b.y
+                    && norm_y <= b.y + b.height
+            })
+            .min_by(|a, b| {
+                let da = (a.x + a.width * 0.5 - norm_x).hypot(a.y + a.height * 0.5 - norm_y);
+                let db = (b.x + b.width * 0.5 - norm_x).hypot(b.y + b.height * 0.5 - norm_y);
+                da.total_cmp(&db)
+            })
+            .copied()
+            .map(|b| clamp_box(b, 0.12, 0.55, 0.22, 0.85))
+            .unwrap_or_else(|| estimate_subject_box_by_color(bgra, width, height, norm_x, norm_y));
+
+        self.seed_from_bbox(bgra, width, height, chosen)
     }
 
     /// Detect moving foreground subjects and track any operator click-seeded target.
@@ -107,11 +153,16 @@ impl FallbackSubjectDetector {
             return results;
         }
 
-        if let Some(tracked) = self.track_click_target(bgra, width, height, cmc_dx, cmc_dy) {
+        // Detect motion blobs FIRST so the click-tracker can detect overlaps & freeze EMA updates
+        let motion_dets = self.detect_motion_subjects(bgra, width, height);
+        self.last_motion_boxes = motion_dets.iter().map(|d| d.bbox).collect();
+
+        if let Some(tracked) =
+            self.track_click_target(bgra, width, height, cmc_dx, cmc_dy, &motion_dets)
+        {
             results.push(tracked);
         }
 
-        let motion_dets = self.detect_motion_subjects(bgra, width, height);
         for det in motion_dets {
             // Skip duplicate motion boxes that heavily overlap the active click-tracked target
             let overlaps_click = results
@@ -131,6 +182,7 @@ impl FallbackSubjectDetector {
         height: u32,
         cmc_dx: f32,
         cmc_dy: f32,
+        motion_dets: &[RawDetection],
     ) -> Option<RawDetection> {
         let target = self.click_target.as_mut()?;
         let bw = target.bbox.width;
@@ -145,7 +197,7 @@ impl FallbackSubjectDetector {
         let origin_x = best_x;
         let origin_y = best_y;
 
-        // Coarse-to-fine 5x5 local search using 96-dim Spatial HSV cosine similarity
+        // Coarse-to-fine 5x5 local translation search using anchor + live Spatial HSV similarity
         for (radius, step_count) in [(0.06_f32, 2_i32), (0.02_f32, 2_i32)] {
             let cx0 = best_x;
             let cy0 = best_y;
@@ -161,7 +213,7 @@ impl FallbackSubjectDetector {
                         height: bh,
                     };
                     let emb = extract_spatial_hsv_descriptor(bgra, width, height, &cand_box);
-                    let sim = emb.cosine_similarity(&target.template);
+                    let sim = target.similarity(&emb);
                     let dist = ((cand_x - origin_x).powi(2) + (cand_y - origin_y).powi(2)).sqrt();
                     let score = sim - 0.18 * dist;
                     if score > best_score {
@@ -181,24 +233,103 @@ impl FallbackSubjectDetector {
 
         let smoothed_x = target.bbox.x * 0.35 + best_x * 0.65;
         let smoothed_y = target.bbox.y * 0.35 + best_y * 0.65;
-        let bbox = NormalizedRect {
-            x: smoothed_x.clamp(0.0, 1.0 - bw),
-            y: smoothed_y.clamp(0.0, 1.0 - bh),
-            width: bw,
-            height: bh,
-        };
-        target.bbox = bbox;
+        let mut next_box = clamp_box(
+            NormalizedRect {
+                x: smoothed_x,
+                y: smoothed_y,
+                width: bw,
+                height: bh,
+            },
+            0.08,
+            0.85,
+            0.16,
+            0.96,
+        );
 
-        let emb = best_emb?;
-        if best_sim >= 0.78 {
-            target.template.blend_ema(&emb, 0.05);
+        // Inspect motion blobs overlapping the tracked target to detect crowding/bystanders
+        let mut overlapping_motion = Vec::new();
+        for det in motion_dets {
+            if rect_iou(&next_box, &det.bbox) > 0.15 {
+                let d_emb = extract_spatial_hsv_descriptor(bgra, width, height, &det.bbox);
+                let d_sim = target.similarity(&d_emb);
+                overlapping_motion.push((rect_iou(&next_box, &det.bbox), d_sim, det.bbox));
+            }
         }
 
+        let overlaps_other = overlapping_motion.len() >= 2
+            || overlapping_motion.iter().any(|(_, sim, _)| *sim < 0.72);
+
+        // Multi-scale adaptation (0.93x / 1.00x / 1.07x) + motion-box blend ONLY while isolated
+        let mut final_emb = best_emb?;
+        if !overlaps_other {
+            let cx = next_box.x + next_box.width * 0.5;
+            let cy = next_box.y + next_box.height * 0.5;
+            let mut best_scale_sim = best_sim;
+            let mut best_scaled = next_box;
+            let mut best_scaled_emb = final_emb.clone();
+
+            for s in [0.93_f32, 1.07_f32] {
+                let sw = (next_box.width * s).clamp(0.08, 0.85);
+                let sh = (next_box.height * s).clamp(0.16, 0.96);
+                let cand = clamp_box(
+                    NormalizedRect {
+                        x: cx - sw * 0.5,
+                        y: cy - sh * 0.5,
+                        width: sw,
+                        height: sh,
+                    },
+                    0.08,
+                    0.85,
+                    0.16,
+                    0.96,
+                );
+                let emb = extract_spatial_hsv_descriptor(bgra, width, height, &cand);
+                let sim = target.similarity(&emb);
+                // Require slight margin before changing scale to prevent jitter/breathing
+                if sim > best_scale_sim + 0.008 {
+                    best_scale_sim = sim;
+                    best_scaled = cand;
+                    best_scaled_emb = emb;
+                }
+            }
+            next_box = best_scaled;
+            final_emb = best_scaled_emb;
+            best_sim = best_scale_sim;
+
+            // If a single matching motion blob overlaps strongly, softly adapt box size toward it
+            if let Some(&(iou, sim, mb)) = overlapping_motion.first() {
+                if overlapping_motion.len() == 1 && iou > 0.30 && sim >= 0.65 {
+                    let ncx = next_box.x + next_box.width * 0.5;
+                    let ncy = next_box.y + next_box.height * 0.5;
+                    let nw = (next_box.width * 0.80 + mb.width * 0.20).clamp(0.08, 0.85);
+                    let nh = (next_box.height * 0.80 + mb.height * 0.20).clamp(0.16, 0.96);
+                    next_box = clamp_box(
+                        NormalizedRect {
+                            x: ncx - nw * 0.5,
+                            y: ncy - nh * 0.5,
+                            width: nw,
+                            height: nh,
+                        },
+                        0.08,
+                        0.85,
+                        0.16,
+                        0.96,
+                    );
+                }
+            }
+
+            if best_sim >= 0.78 {
+                target.live_template.blend_ema(&final_emb, 0.05);
+            }
+        }
+
+        target.bbox = next_box;
+
         Some(RawDetection {
-            bbox,
+            bbox: next_box,
             confidence: 0.90,
             keypoints: Vec::new(),
-            embedding: Some(emb),
+            embedding: Some(final_emb),
         })
     }
 
@@ -299,7 +430,7 @@ impl FallbackSubjectDetector {
             raw_boxes.push(NormalizedRect { x: x0, y: y0, width: bw, height: bh });
         }
 
-        // Merge nearby/overlapping motion components into unified subject boxes
+        // Merge ONLY overlapping or vertically stacked fragments (never horizontally adjacent people!)
         let mut merged = true;
         while merged {
             merged = false;
@@ -354,15 +485,121 @@ impl FallbackSubjectDetector {
     }
 }
 
+fn clamp_box(
+    b: NormalizedRect,
+    min_w: f32,
+    max_w: f32,
+    min_h: f32,
+    max_h: f32,
+) -> NormalizedRect {
+    let width = b.width.clamp(min_w, max_w);
+    let height = b.height.clamp(min_h, max_h);
+    NormalizedRect {
+        x: b.x.clamp(0.0, 1.0 - width),
+        y: b.y.clamp(0.0, 1.0 - height),
+        width,
+        height,
+    }
+}
+
+/// Fast local color-similarity probe around `(norm_x, norm_y)` to size an initial click box.
+/// Falls back cleanly to `(0.20, 0.38)` on uniform low-contrast scenes.
+fn estimate_subject_box_by_color(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    norm_x: f32,
+    norm_y: f32,
+) -> NormalizedRect {
+    let fallback = clamp_box(
+        NormalizedRect {
+            x: norm_x - 0.10,
+            y: norm_y - 0.19,
+            width: 0.20,
+            height: 0.38,
+        },
+        0.12,
+        0.55,
+        0.22,
+        0.85,
+    );
+
+    let w = width as usize;
+    let h = height as usize;
+    let cx = ((norm_x * w as f32) as usize).min(w - 1);
+    let cy = ((norm_y * h as f32) as usize).min(h - 1);
+    let ci = (cy * w + cx) * 4;
+    let seed = [bgra[ci] as i32, bgra[ci + 1] as i32, bgra[ci + 2] as i32];
+
+    let max_half_w = (w as f32 * 0.22) as usize;
+    let max_half_h = (h as f32 * 0.32) as usize;
+    let dist_ok = |x: usize, y: usize| -> bool {
+        let i = (y * w + x) * 4;
+        let db = (bgra[i] as i32 - seed[0]).abs();
+        let dg = (bgra[i + 1] as i32 - seed[1]).abs();
+        let dr = (bgra[i + 2] as i32 - seed[2]).abs();
+        db + dg + dr <= 95
+    };
+
+    let mut left = cx;
+    let mut right = cx;
+    let mut up = cy;
+    let mut down = cy;
+    let step_x = (w / 64).max(1);
+    let step_y = (h / 48).max(1);
+
+    while left > cx.saturating_sub(max_half_w) && left >= step_x && dist_ok(left - step_x, cy) {
+        left -= step_x;
+    }
+    while right + step_x < (cx + max_half_w).min(w) && dist_ok(right + step_x, cy) {
+        right += step_x;
+    }
+    while up > cy.saturating_sub(max_half_h) && up >= step_y && dist_ok(cx, up - step_y) {
+        up -= step_y;
+    }
+    while down + step_y < (cy + max_half_h).min(h) && dist_ok(cx, down + step_y) {
+        down += step_y;
+    }
+
+    let rw = (right - left) as f32 / w as f32;
+    let rh = (down - up) as f32 / h as f32;
+    // Uniform scene (probed full max region) or tiny speck -> use balanced default box
+    if rw < 0.08 || rh < 0.12 || (rw > 0.40 && rh > 0.58) {
+        return fallback;
+    }
+    clamp_box(
+        NormalizedRect {
+            x: (left as f32 / w as f32) - 0.02,
+            y: (up as f32 / h as f32) - 0.03,
+            width: rw + 0.04,
+            height: rh + 0.06,
+        },
+        0.12,
+        0.55,
+        0.22,
+        0.85,
+    )
+}
+
 fn boxes_should_merge(a: &NormalizedRect, b: &NormalizedRect) -> bool {
-    let margin = 0.04;
-    let ax1 = a.x - margin;
-    let ay1 = a.y - margin;
-    let ax2 = a.x + a.width + margin;
-    let ay2 = a.y + a.height + margin;
+    if rect_iou(a, b) > 0.05 {
+        return true;
+    }
+    // Only merge non-overlapping fragments if they are vertically stacked parts of the same person
+    let ax2 = a.x + a.width;
     let bx2 = b.x + b.width;
+    let h_overlap = (ax2.min(bx2) - a.x.max(b.x)).max(0.0);
+    let min_w = a.width.min(b.width).max(1e-4);
+    let ay2 = a.y + a.height;
     let by2 = b.y + b.height;
-    ax1 <= bx2 && ax2 >= b.x && ay1 <= by2 && ay2 >= b.y
+    let v_gap = if ay2 < b.y {
+        b.y - ay2
+    } else if by2 < a.y {
+        a.y - by2
+    } else {
+        0.0
+    };
+    (h_overlap / min_w) >= 0.30 && v_gap <= 0.055
 }
 
 fn union_box(a: &NormalizedRect, b: &NormalizedRect) -> NormalizedRect {
@@ -440,10 +677,35 @@ mod tests {
         // Empty/mismatched buffers return empty safely
         assert!(det.detect(&[], 0, 0, 0.0, 0.0).is_empty());
         assert!(det.seed_click_target(&[], 0, 0, 0.5, 0.5).is_none());
+        assert!(det.seed_from_bbox(&[], 0, 0, NormalizedRect { x: 0.1, y: 0.1, width: 0.2, height: 0.3 }).is_none());
     }
 
     #[test]
-    fn click_seeded_target_tracks_colored_subject_across_frames_and_clears() {
+    fn side_by_side_moving_subjects_stay_separate_while_vertical_fragments_merge() {
+        let mut det = FallbackSubjectDetector::new();
+        let (w, h) = (192_u32, 108_u32);
+        let bg = vec![24_u8; (w * h * 4) as usize];
+        det.detect(&bg, w, h, 0.0, 0.0);
+
+        // Two side-by-side speakers separated by a narrow gap (horizontal)
+        let mut two = bg.clone();
+        paint_rect(&mut two, w, h, 0.34, 0.50, 0.14, 0.48, [40, 60, 220]);
+        paint_rect(&mut two, w, h, 0.60, 0.50, 0.14, 0.48, [220, 140, 40]);
+        let found = det.detect(&two, w, h, 0.0, 0.0);
+        assert_eq!(found.len(), 2, "side-by-side people must stay as 2 separate boxes");
+
+        // Vertically stacked fragments of the same person SHOULD merge
+        let upper = NormalizedRect { x: 0.40, y: 0.20, width: 0.14, height: 0.20 };
+        let lower = NormalizedRect { x: 0.41, y: 0.43, width: 0.14, height: 0.22 };
+        assert!(boxes_should_merge(&upper, &lower));
+        // Horizontally adjacent boxes with small gap must NOT merge
+        let left = NormalizedRect { x: 0.20, y: 0.20, width: 0.14, height: 0.50 };
+        let right = NormalizedRect { x: 0.37, y: 0.20, width: 0.14, height: 0.50 };
+        assert!(!boxes_should_merge(&left, &right));
+    }
+
+    #[test]
+    fn click_seeded_target_tracks_colored_subject_scales_on_zoom_and_freezes_on_overlap() {
         let mut det = FallbackSubjectDetector::new();
         let (w, h) = (192_u32, 108_u32);
 
@@ -460,6 +722,28 @@ mod tests {
         assert!(!out.is_empty());
         let cx = out[0].bbox.x + out[0].bbox.width * 0.5;
         assert!((cx - 0.45).abs() < 0.06, "expected tracked center near 0.45, got {cx}");
+
+        // Simulate zoom-in: colored target grows larger -> box should expand smoothly
+        let initial_area = det.click_target_bbox().unwrap().width * det.click_target_bbox().unwrap().height;
+        let mut zoomed = vec![25_u8; (w * h * 4) as usize];
+        paint_rect(&mut zoomed, w, h, 0.45, 0.50, 0.32, 0.62, [40, 60, 220]);
+        for _ in 0..5 {
+            det.detect(&zoomed, w, h, 0.0, 0.0);
+        }
+        let after_area = det.click_target_bbox().unwrap().width * det.click_target_bbox().unwrap().height;
+        assert!(after_area >= initial_area, "tracked box should not shrink on zoom-in ({after_area} vs {initial_area})");
+
+        // Switch target via seed_from_bbox & test overlap freeze (bystander crosses over locked subject)
+        let target_b_box = NormalizedRect { x: 0.65, y: 0.25, width: 0.18, height: 0.42 };
+        let mut f_overlap = vec![25_u8; (w * h * 4) as usize];
+        paint_rect(&mut f_overlap, w, h, 0.74, 0.46, 0.18, 0.42, [200, 180, 40]);
+        det.seed_from_bbox(&f_overlap, w, h, target_b_box).unwrap();
+        let live_before = det.click_target.as_ref().unwrap().live_template.values.clone();
+        // Paint overlapping distinct bystander right across Target B
+        paint_rect(&mut f_overlap, w, h, 0.74, 0.46, 0.20, 0.44, [20, 230, 60]);
+        let _ = det.detect(&f_overlap, w, h, 0.0, 0.0);
+        let live_after = det.click_target.as_ref().unwrap().live_template.values.clone();
+        assert_eq!(live_before, live_after, "live template must freeze when distinct bystander overlaps");
 
         det.clear_click_target();
         assert!(!det.has_click_target());

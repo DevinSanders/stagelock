@@ -144,12 +144,12 @@ impl Default for FramingSolver {
 /// Target eye-line vertical coordinate and target anatomical scale metric per broadcast shot preset.
 pub fn preset_targets(preset: FramingPreset) -> (f32, f32) {
     match preset {
-        // Close-Up (Head & Shoulders): eyes right on upper third (33%), shoulder/head scale larger
-        FramingPreset::CloseUp => (0.333, 0.78),
+        // Close-Up (Head & Shoulders): eyes on upper third (33%), tight shoulder/head framing
+        FramingPreset::CloseUp => (0.333, 0.84),
         // Waist-Up (Medium Broadcast): eyes around 28%, cuts cleanly just below waist/hips
-        FramingPreset::WaistUp => (0.28, 0.56),
-        // Full Height: natural 12% headroom (eyes ~17%), full head-to-feet body ~78% height
-        FramingPreset::FullHeight => (0.17, 0.78),
+        FramingPreset::WaistUp => (0.28, 0.68),
+        // Full Height: natural headroom (eyes ~17%), full head-to-feet body ~76% height
+        FramingPreset::FullHeight => (0.17, 0.76),
     }
 }
 
@@ -205,7 +205,8 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, preset: FramingPreset) 
                 };
                 (sh_w * 2.2).max(torso_h * 1.9)
             } else {
-                b.height
+                // Width-aware bbox fallback: zooms in until subject fills ~48% frame width
+                (b.width * 1.75).max(b.height * 0.48)
             }
         }
         FramingPreset::WaistUp => {
@@ -214,7 +215,8 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, preset: FramingPreset) 
                 let hip_y = (lh.y + rh.y) * 0.5;
                 ((hip_y - anchor_y).abs() * 1.15).max(b.height * 0.55)
             } else {
-                b.height * 0.85
+                // Medium bbox fallback: strictly wider than Close-Up and tighter than Full Height (~34% width)
+                (b.width * 2.00).max(b.height * 0.62)
             }
         }
         FramingPreset::FullHeight => {
@@ -359,5 +361,29 @@ mod tests {
             let e = solver.compute(&no_kps, &cfg, 0.0, 0.033);
             assert!(e.subject_scale > 0.05);
         }
+
+        // Strict monotonic optical zoom ordering on a typical 0.22x0.72 no-keypoint subject bbox
+        let standing = DetectedSubject {
+            track_id: 2,
+            bbox: NormalizedRect { x: 0.39, y: 0.14, width: 0.22, height: 0.72 },
+            confidence: 0.9,
+            is_locked: true,
+            identity_similarity: Some(0.9),
+            keypoints: Vec::new(),
+            face_sharpness: None,
+        };
+        cfg.preset = FramingPreset::CloseUp;
+        let z_close = solver.compute(&standing, &cfg, 0.0, 0.033).err_zoom;
+        cfg.preset = FramingPreset::WaistUp;
+        let z_waist = solver.compute(&standing, &cfg, 0.0, 0.033).err_zoom;
+        cfg.preset = FramingPreset::FullHeight;
+        let z_full = solver.compute(&standing, &cfg, 0.0, 0.033).err_zoom;
+        assert!(
+            z_close > z_waist && z_waist > z_full,
+            "expected monotonic zoom error CloseUp ({z_close:.3}) > WaistUp ({z_waist:.3}) > FullHeight ({z_full:.3})"
+        );
+        assert!(z_close > 0.40);
+        assert!(z_waist > 0.20);
+        assert!(z_full.abs() < 0.10);
     }
 }
