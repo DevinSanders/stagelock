@@ -289,6 +289,7 @@ fn build_router(state: AppState) -> Router {
         .route("/api/v1/cameras/{id}/ptz/focus", post(ptz_focus))
         .route("/api/v1/cameras/{id}/ptz/preset", post(ptz_preset))
         .route("/api/v1/cameras/{id}/ptz/calibrate", post(ptz_calibrate))
+        .route("/api/v1/cameras/{id}/ptz/test", post(ptz_test))
         .route("/api/v1/cameras/{id}/stream.mjpeg", get(stream_mjpeg))
         .route("/api/v1/cameras/{id}/snapshot.jpg", get(snapshot_jpeg))
         .route("/api/v1/integrations/vmix", get(get_vmix_state))
@@ -728,6 +729,28 @@ async fn ptz_calibrate(
     match state.tracking.calibrate_camera(id).await {
         Ok(report) => Json(report).into_response(),
         Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+    }
+}
+
+async fn ptz_test(
+    State(state): State<AppState>,
+    Path(id): Path<CameraId>,
+) -> impl IntoResponse {
+    let Some(driver) = state.ptz.get(id).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "No PTZ protocol configured for this camera",
+        )
+            .into_response();
+    };
+    match driver.probe().await {
+        Ok(message) => Json(serde_json::json!({
+            "ok": true,
+            "protocol": driver.protocol_name(),
+            "message": message,
+        }))
+        .into_response(),
+        Err(err) => (StatusCode::BAD_GATEWAY, err.to_string()).into_response(),
     }
 }
 
@@ -1450,6 +1473,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stop_no_ptz.status(), StatusCode::BAD_REQUEST);
+        let test_no_ptz = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{}/ptz/test", cam.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(test_no_ptz.status(), StatusCode::BAD_REQUEST);
 
         // Disabled vMix command -> 502 Bad Gateway
         let vmix_resp = app
@@ -1734,6 +1767,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cal.status(), StatusCode::OK);
+
+        let ptz_test_ok = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{id}/ptz/test"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ptz_test_ok.status(), StatusCode::OK);
 
         // Integrations config PUTs
         let _ = app

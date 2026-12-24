@@ -114,6 +114,10 @@ export const api = {
     req<void>(`/api/v1/cameras/${id}/ptz/preset`, { method: "POST", body: JSON.stringify({ action, slot }) }),
   ptzCalibrate: (id: string) =>
     req<CalibrationReport>(`/api/v1/cameras/${id}/ptz/calibrate`, { method: "POST" }),
+  ptzTest: (id: string) =>
+    req<{ ok: boolean; protocol: string; message: string }>(`/api/v1/cameras/${id}/ptz/test`, {
+      method: "POST",
+    }),
   updateCameraVmixBinding: (id: string, input_ref: string | null) =>
     req<CameraConfig>(`/api/v1/cameras/${id}/vmix`, {
       method: "PUT",

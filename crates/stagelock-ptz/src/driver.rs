@@ -55,4 +55,9 @@ pub trait PtzDriver: Send + Sync {
 
     /// Adjust Layer-1 camera hardware imaging (WB, exposure, sharpness, contrast, etc.).
     async fn set_imaging(&self, cmd: ImagingCommand) -> Result<()>;
+
+    /// Non-destructive connection probe (e.g. VISCA CAM_VersionInq) returning a status summary.
+    async fn probe(&self) -> Result<String> {
+        Ok(format!("{} driver active", self.protocol_name()))
+    }
 }

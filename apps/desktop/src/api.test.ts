@@ -44,6 +44,7 @@ describe("api client (happy paths & HTTP failure paths)", () => {
     await api.ptzFocus("1", { mode: "one_push" });
     await api.ptzPreset("1", "recall", 1);
     await api.ptzCalibrate("1");
+    await api.ptzTest("1");
     await api.updateCameraVmixBinding("1", "2");
     await api.getVmixState();
     await api.updateVmixConfig({ enabled: true, host: "127.0.0.1", http_port: 8088, tcp_port: 8099 });
@@ -55,7 +56,7 @@ describe("api client (happy paths & HTTP failure paths)", () => {
     await api.updateCamera("cam1", {} as never);
     await api.updateButtonsConfig({ enabled: false, base_url: "http://127.0.0.1:8000", api_key: "" });
 
-    expect(fetchMock).toHaveBeenCalledTimes(31);
+    expect(fetchMock).toHaveBeenCalledTimes(32);
   });
 
   it("throws informative Error on HTTP 404 / 502 and network failures", async () => {

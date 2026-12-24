@@ -10,8 +10,11 @@ use tracing::debug;
 
 use crate::driver::{FocusCommand, ImagingCommand, PtzDriver};
 
-/// Standard Sony VISCA-over-IP sequence number reset packet (sent once per session).
-const SONY_SEQ_RESET_PACKET: [u8; 9] = [0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01];
+/// Standard Sony VISCA-over-IP sequence number reset packet (`seq = 0`, sent once per session).
+const SONY_SEQ_RESET_PACKET: [u8; 9] = [0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+/// Read-only VISCA CAM_VersionInq payload (`81 09 00 02 FF`).
+const VISCA_VERSION_INQUIRY: [u8; 5] = [0x81, 0x09, 0x00, 0x02, 0xFF];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViscaTransport {
@@ -44,11 +47,22 @@ impl ViscaIpDriver {
         }
     }
 
-    /// Wrap a raw VISCA command in the Sony 8-byte VISCA-over-IP header.
+    /// Wrap a raw VISCA command in the Sony 8-byte VISCA-over-IP header (`0x01 0x00`).
     pub fn wrap_sony_header(payload: &[u8], sequence: u32) -> Vec<u8> {
         let len = payload.len() as u16;
         let mut packet = Vec::with_capacity(8 + payload.len());
         packet.extend_from_slice(&[0x01, 0x00]); // VISCA command payload type
+        packet.extend_from_slice(&len.to_be_bytes());
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// Wrap a raw VISCA inquiry in the Sony 8-byte VISCA-over-IP header (`0x01 0x10`).
+    pub fn wrap_sony_inquiry(payload: &[u8], sequence: u32) -> Vec<u8> {
+        let len = payload.len() as u16;
+        let mut packet = Vec::with_capacity(8 + payload.len());
+        packet.extend_from_slice(&[0x01, 0x10]); // VISCA inquiry payload type
         packet.extend_from_slice(&len.to_be_bytes());
         packet.extend_from_slice(&sequence.to_be_bytes());
         packet.extend_from_slice(payload);
@@ -261,6 +275,83 @@ impl PtzDriver for ViscaIpDriver {
         }
         Ok(())
     }
+
+    async fn probe(&self) -> Result<String> {
+        let addr = format!("{}:{}", self.host, self.port);
+        match self.transport {
+            ViscaTransport::SonyUdp | ViscaTransport::RawUdp => {
+                let mut guard = self.udp_socket.lock().await;
+                if guard.is_none() {
+                    *guard = Some(UdpSocket::bind("0.0.0.0:0").await?);
+                }
+                let sock = guard.as_ref().expect("udp_socket initialized");
+                let mut buf = [0u8; 64];
+                while sock.try_recv(&mut buf).is_ok() {}
+
+                if self.transport == ViscaTransport::SonyUdp {
+                    if !self.sony_reset_sent.swap(true, Ordering::AcqRel) {
+                        sock.send_to(&SONY_SEQ_RESET_PACKET, &addr).await?;
+                        self.seq.store(1, Ordering::Release);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        while sock.try_recv(&mut buf).is_ok() {}
+                    }
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    let pkt = Self::wrap_sony_inquiry(&VISCA_VERSION_INQUIRY, seq);
+                    sock.send_to(&pkt, &addr).await?;
+                } else {
+                    sock.send_to(&VISCA_VERSION_INQUIRY, &addr).await?;
+                }
+
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(anyhow::anyhow!(
+                            "No VISCA reply from {}:{} within 800ms — verify camera IP, port, and UDP header mode",
+                            self.host,
+                            self.port
+                        ));
+                    }
+                    match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
+                        Ok(Ok((n, _)))
+                            if n >= 3 && (buf[n - 1] == 0xFF || (buf[0] == 0x01 && buf[1] == 0x11)) =>
+                        {
+                            return Ok(format!("VISCA camera responded ({n} bytes)"));
+                        }
+                        Ok(Ok(_)) => continue,
+                        Ok(Err(err)) => return Err(err.into()),
+                        Err(_) => {
+                            return Err(anyhow::anyhow!(
+                                "No VISCA reply from {}:{} within 800ms — verify camera IP, port, and UDP header mode",
+                                self.host,
+                                self.port
+                            ));
+                        }
+                    }
+                }
+            }
+            ViscaTransport::RawTcp => {
+                use tokio::io::AsyncReadExt;
+                let mut stream = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    TcpStream::connect(&addr),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("VISCA TCP timeout connecting to {addr}"))??;
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    stream.write_all(&VISCA_VERSION_INQUIRY),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("VISCA TCP write timeout to {addr}"))??;
+                let mut buf = [0u8; 64];
+                match tokio::time::timeout(Duration::from_millis(800), stream.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => Ok(format!("VISCA camera responded ({n} bytes)")),
+                    _ => Ok(format!("VISCA TCP connected to {}:{}", self.host, self.port)),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +468,7 @@ mod tests {
         let mut buf = [0u8; 64];
         let (n0, src0) = udp_srv.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n0], &SONY_SEQ_RESET_PACKET);
+        assert_eq!(u32::from_be_bytes(buf[4..8].try_into().unwrap()), 0, "Sony reset packet must use seq=0");
         let (n1, src1) = udp_srv.recv_from(&mut buf).await.unwrap();
         assert_eq!(src0, src1, "persistent UDP socket must be reused");
         assert_eq!(&buf[0..2], &[0x01, 0x00]);
@@ -426,5 +518,57 @@ mod tests {
         // Failure path: TCP connection refused on closed port
         let closed_tcp = ViscaIpDriver::new("127.0.0.1", 1, ViscaTransport::RawTcp);
         assert!(closed_tcp.stop().await.is_err());
+
+        // Probe happy path: Sony UDP inquiry receives a VISCA reply
+        let probe_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe_port = probe_srv.local_addr().unwrap().port();
+        let responder = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            // Receive seq reset (seq=0)
+            let _ = probe_srv.recv_from(&mut b).await.unwrap();
+            // Receive inquiry (0x01 0x10)
+            let (_, peer) = probe_srv.recv_from(&mut b).await.unwrap();
+            assert_eq!(&b[0..2], &[0x01, 0x10]);
+            let reply = [0x01, 0x11, 0x00, 0x0A, 0x00, 0x00, 0x00, 0x01, 0x90, 0x50, 0x02, 0x20, 0x05, 0x43, 0x31, 0x00, 0x0D, 0xFF];
+            let _ = probe_srv.send_to(&reply, peer).await;
+        });
+        let probe_sony = ViscaIpDriver::new("127.0.0.1", probe_port, ViscaTransport::SonyUdp);
+        let msg = probe_sony.probe().await.unwrap();
+        assert!(msg.contains("VISCA camera responded"));
+        responder.await.unwrap();
+
+        // Probe happy path: Raw UDP inquiry receives raw VISCA reply ending in 0xFF
+        let raw_probe_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raw_probe_port = raw_probe_srv.local_addr().unwrap().port();
+        let raw_responder = tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let (_, peer) = raw_probe_srv.recv_from(&mut b).await.unwrap();
+            assert_eq!(&b[0..5], &VISCA_VERSION_INQUIRY);
+            let _ = raw_probe_srv.send_to(&[0x90, 0x50, 0x02, 0xFF], peer).await;
+        });
+        let probe_raw = ViscaIpDriver::new("127.0.0.1", raw_probe_port, ViscaTransport::RawUdp);
+        assert!(probe_raw.probe().await.unwrap().contains("VISCA camera responded"));
+        raw_responder.await.unwrap();
+
+        // Probe happy path: Raw TCP inquiry connects & receives reply
+        let tcp_probe_srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_probe_port = tcp_probe_srv.local_addr().unwrap().port();
+        let tcp_responder = tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut s, _) = tcp_probe_srv.accept().await.unwrap();
+            let mut b = [0u8; 16];
+            let _ = s.read(&mut b).await;
+            let _ = s.write_all(&[0x90, 0x50, 0x02, 0xFF]).await;
+        });
+        let probe_tcp = ViscaIpDriver::new("127.0.0.1", tcp_probe_port, ViscaTransport::RawTcp);
+        assert!(probe_tcp.probe().await.unwrap().contains("VISCA camera responded"));
+        tcp_responder.await.unwrap();
+
+        // Probe failure path: unanswered UDP socket times out with actionable error
+        let silent_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = silent_srv.local_addr().unwrap().port();
+        let silent_udp = ViscaIpDriver::new("127.0.0.1", silent_port, ViscaTransport::RawUdp);
+        let err = silent_udp.probe().await.unwrap_err().to_string();
+        assert!(err.contains("No VISCA reply"));
     }
 }

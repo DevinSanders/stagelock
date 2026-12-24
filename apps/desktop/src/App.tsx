@@ -63,6 +63,8 @@ export const App: React.FC = () => {
   const [calReport, setCalReport] = useState<CalibrationReport | null>(null);
   const [calError, setCalError] = useState<string | null>(null);
   const [ptzError, setPtzError] = useState<string | null>(null);
+  const [ptzTesting, setPtzTesting] = useState(false);
+  const [ptzStatus, setPtzStatus] = useState<string | null>(null);
   const [streamRev, setStreamRev] = useState(0);
   const [tileRetryByCam, setTileRetryByCam] = useState<Record<string, number>>({});
 
@@ -72,6 +74,12 @@ export const App: React.FC = () => {
       setTab("tracking");
     }
   }, [isCompact, tab]);
+
+  // When switching cameras, clear transient PTZ test/error notices
+  useEffect(() => {
+    setPtzStatus(null);
+    setPtzError(null);
+  }, [selectedId]);
 
   const loadCameras = useCallback(async () => {
     try {
@@ -760,13 +768,35 @@ export const App: React.FC = () => {
                   <div className="section">
                     <div className="section-title">
                       <span>PTZ Target</span>
-                      <button
-                        type="button"
-                        className="btn small"
-                        onClick={() => openEditCamera(selectedCamera)}
-                      >
-                        Edit PTZ…
-                      </button>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn small"
+                          disabled={ptzTesting}
+                          onClick={async () => {
+                            setPtzTesting(true);
+                            setPtzError(null);
+                            setPtzStatus(null);
+                            try {
+                              const res = await api.ptzTest(selectedCamera.id);
+                              setPtzStatus(res.message);
+                            } catch (err) {
+                              setPtzError(err instanceof Error ? err.message : String(err));
+                            } finally {
+                              setPtzTesting(false);
+                            }
+                          }}
+                        >
+                          {ptzTesting ? "Testing…" : "Test PTZ"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn small"
+                          onClick={() => openEditCamera(selectedCamera)}
+                        >
+                          Edit PTZ…
+                        </button>
+                      </div>
                     </div>
                     <div
                       style={{
@@ -776,6 +806,11 @@ export const App: React.FC = () => {
                     >
                       {formatPtzSummary(selectedCamera)}
                     </div>
+                    {ptzStatus && (
+                      <div style={{ fontSize: 11.5, color: "#86efac", marginTop: 4 }}>
+                        {ptzStatus}
+                      </div>
+                    )}
                     {ptzError && (
                       <div role="alert" style={{ fontSize: 11.5, color: "#fca5a5", marginTop: 4 }}>
                         PTZ error: {ptzError}
@@ -1035,6 +1070,7 @@ export const App: React.FC = () => {
               patchCameraLocal(updated);
               setStreamRev((r) => r + 1);
               setPtzError(null);
+              setPtzStatus(null);
               await loadCameras();
             } else {
               const created = await api.createCamera(cam);
