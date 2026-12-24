@@ -70,6 +70,7 @@ export const CameraMonitor: React.FC<Props> = ({
           <WebCodecsVideo
             cameraId={camera.id}
             cameraName={camera.name}
+            streamKey={JSON.stringify(camera.source)}
             maxFps={maxFps}
             onTransportChange={handleTransportChange}
           />

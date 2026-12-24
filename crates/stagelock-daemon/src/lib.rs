@@ -463,12 +463,25 @@ async fn update_camera(
     Json(mut cam): Json<CameraConfig>,
 ) -> impl IntoResponse {
     cam.id = id;
+    let prev = state.store.get_camera(id).await;
     match state.store.upsert_camera(cam).await {
         Ok(saved) => {
             state.ptz.configure_camera(&saved).await;
             if saved.enabled {
-                let _ = state.media.start_or_restart_camera(saved.clone()).await;
-                state.tracking.start_or_restart_camera(saved.id).await;
+                let source_unchanged = prev
+                    .as_ref()
+                    .is_some_and(|p| p.enabled && p.source == saved.source);
+                if source_unchanged {
+                    if let Some(handle) = state.media.get_handle(saved.id).await {
+                        handle.update_config(saved.clone()).await;
+                    } else {
+                        let _ = state.media.start_or_restart_camera(saved.clone()).await;
+                        state.tracking.start_or_restart_camera(saved.id).await;
+                    }
+                } else {
+                    let _ = state.media.start_or_restart_camera(saved.clone()).await;
+                    state.tracking.start_or_restart_camera(saved.id).await;
+                }
             } else {
                 state.tracking.stop_camera(saved.id).await;
                 state.media.stop_camera(saved.id).await;
@@ -596,6 +609,13 @@ async fn ptz_move(
     Path(id): Path<CameraId>,
     Json(req): Json<PtzMoveRequest>,
 ) -> impl IntoResponse {
+    let Some(driver) = state.ptz.get(id).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "No PTZ protocol configured for this camera",
+        )
+            .into_response();
+    };
     state.tracking.notify_manual_override(id, 2.5).await;
     if let Some(handle) = state.media.get_handle(id).await {
         handle
@@ -606,22 +626,47 @@ async fn ptz_move(
             })
             .await;
     }
-    if let Some(driver) = state.ptz.get(id).await {
-        let _ = driver.pan_tilt_speed(req.pan, req.tilt).await;
-        let _ = driver.zoom_speed(req.zoom).await;
+    let has_pt = req.pan.abs() > 1e-3 || req.tilt.abs() > 1e-3;
+    let has_z = req.zoom.abs() > 1e-3;
+    if !has_pt && !has_z {
+        if let Err(err) = driver.stop().await {
+            warn!(camera_id = %id, error = %err, "PTZ stop command failed");
+            return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+        }
+    } else {
+        if has_pt {
+            if let Err(err) = driver.pan_tilt_speed(req.pan, req.tilt).await {
+                warn!(camera_id = %id, error = %err, "PTZ pan/tilt command failed");
+                return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+            }
+        }
+        if has_z {
+            if let Err(err) = driver.zoom_speed(req.zoom).await {
+                warn!(camera_id = %id, error = %err, "PTZ zoom command failed");
+                return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
+            }
+        }
     }
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn ptz_stop(State(state): State<AppState>, Path(id): Path<CameraId>) -> impl IntoResponse {
+    let Some(driver) = state.ptz.get(id).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "No PTZ protocol configured for this camera",
+        )
+            .into_response();
+    };
     state.tracking.notify_manual_override(id, 1.5).await;
     if let Some(handle) = state.media.get_handle(id).await {
         handle.set_ptz_velocity(PtzVelocity::default()).await;
     }
-    if let Some(driver) = state.ptz.get(id).await {
-        let _ = driver.stop().await;
+    if let Err(err) = driver.stop().await {
+        warn!(camera_id = %id, error = %err, "PTZ stop command failed");
+        return (StatusCode::BAD_GATEWAY, err.to_string()).into_response();
     }
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn ptz_focus(
@@ -965,11 +1010,25 @@ async fn stream_mjpeg(
         .map(|f| Duration::from_millis((1000 / f) as u64));
 
     let rx = handle.preview_rx;
+    let initial_frame = rx.borrow().clone();
     let shutdown_rx = state.shutdown_tx.subscribe();
     let body_stream = stream::unfold(
-        (rx, shutdown_rx, Instant::now() - Duration::from_secs(1)),
-        move |(mut rx, mut shutdown_rx, mut last_sent)| async move {
+        (rx, shutdown_rx, Instant::now() - Duration::from_secs(1), initial_frame),
+        move |(mut rx, mut shutdown_rx, mut last_sent, mut pending_initial)| async move {
             loop {
+                if let Some(frame) = pending_initial.take() {
+                    last_sent = Instant::now();
+                    let mut chunk = Vec::with_capacity(frame.len() + 96);
+                    chunk.extend_from_slice(b"--slframe\r\nContent-Type: image/jpeg\r\nContent-Length: ");
+                    chunk.extend_from_slice(frame.len().to_string().as_bytes());
+                    chunk.extend_from_slice(b"\r\n\r\n");
+                    chunk.extend_from_slice(&frame);
+                    chunk.extend_from_slice(b"\r\n");
+                    return Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                        (rx, shutdown_rx, last_sent, None),
+                    ));
+                }
                 if *shutdown_rx.borrow() {
                     return None;
                 }
@@ -1002,7 +1061,7 @@ async fn stream_mjpeg(
                 chunk.extend_from_slice(b"\r\n");
                 return Some((
                     Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
-                    (rx, shutdown_rx, last_sent),
+                    (rx, shutdown_rx, last_sent, None),
                 ));
             }
         },
@@ -1368,6 +1427,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cal_resp.status(), StatusCode::BAD_REQUEST);
+
+        // PTZ move & stop on a camera with PtzConfig::None -> 400 Bad Request
+        let move_no_ptz = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{}/ptz/move", cam.id))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"pan":0.5,"tilt":0.0,"zoom":0.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(move_no_ptz.status(), StatusCode::BAD_REQUEST);
+        let stop_no_ptz = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{}/ptz/stop", cam.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stop_no_ptz.status(), StatusCode::BAD_REQUEST);
 
         // Disabled vMix command -> 502 Bad Gateway
         let vmix_resp = app
@@ -1757,6 +1839,67 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
         osc_task.abort();
+
+        // PUT camera update changing PTZ only (visca_ip_raw_udp -> visca_ip_sony) persists & updates in-place
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_sock.local_addr().unwrap().port();
+        let mut visca_cam = saved.clone();
+        visca_cam.ptz = PtzConfig::ViscaIpRawUdp {
+            host: "127.0.0.1".into(),
+            port: udp_port,
+        };
+        let put_visca = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/cameras/{id}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&visca_cam).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_visca.status(), StatusCode::OK);
+        let reloaded_visca = store.get_camera(id).await.unwrap();
+        assert_eq!(reloaded_visca.ptz, visca_cam.ptz);
+        assert_eq!(ptz.get(id).await.unwrap().protocol_name(), "visca_ip_raw_udp");
+
+        // Pan-only move sends ONLY pan/tilt command (no redundant zoom stop)
+        let pan_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{id}/ptz/move"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"pan":0.5,"tilt":0.0,"zoom":0.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pan_resp.status(), StatusCode::NO_CONTENT);
+        let mut rx_buf = [0u8; 32];
+        let (n_pt, _) = tokio::time::timeout(Duration::from_secs(1), udp_sock.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n_pt, 9, "pan-only move should send single 9-byte VISCA pan/tilt frame");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(60), udp_sock.recv_from(&mut rx_buf))
+                .await
+                .is_err(),
+            "pan-only move must not send redundant zoom stop frame"
+        );
+
+        // Zero-velocity move routes cleanly to stop
+        let zero_move = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/api/v1/cameras/{id}/ptz/move"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"pan":0.0,"tilt":0.0,"zoom":0.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_move.status(), StatusCode::NO_CONTENT);
 
         // PUT camera update (enabled -> disabled stops workers cleanly)
         let mut disabled = saved.clone();

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tracing::info;
 #[cfg(not(feature = "gst-native"))]
 use tracing::warn;
@@ -301,19 +302,19 @@ pub fn build_bgra_capture_pipeline(
             let elem = {
                 let trimmed = device_id.trim();
                 if trimmed.is_empty() || trimmed == "0" {
-                    "mfvideosrc ! decodebin".to_string()
+                    "mfvideosrc ! queue leaky=downstream max-size-buffers=2 ! decodebin".to_string()
                 } else if trimmed.starts_with(r"\\") || trimmed.starts_with("@device:") {
                     let escaped = trimmed.replace('\\', "\\\\");
-                    format!("mfvideosrc device-path=\"{escaped}\" ! decodebin")
+                    format!("mfvideosrc device-path=\"{escaped}\" ! queue leaky=downstream max-size-buffers=2 ! decodebin")
                 } else {
                     let escaped = trimmed.replace('"', "\\\"");
-                    format!("mfvideosrc device-name=\"{escaped}\" ! decodebin")
+                    format!("mfvideosrc device-name=\"{escaped}\" ! queue leaky=downstream max-size-buffers=2 ! decodebin")
                 }
             };
             #[cfg(target_os = "macos")]
-            let elem = format!("avfvideosrc device-index={device_id} ! decodebin");
+            let elem = format!("avfvideosrc device-index={device_id} ! queue leaky=downstream max-size-buffers=2 ! decodebin");
             #[cfg(target_os = "linux")]
-            let elem = format!("v4l2src device=\"{device_id}\" ! decodebin");
+            let elem = format!("v4l2src device=\"{device_id}\" ! queue leaky=downstream max-size-buffers=2 ! decodebin");
 
             (elem, "GStreamer USB / MediaFoundation".to_string(), true)
         }
@@ -352,7 +353,51 @@ pub struct GstFrameSource {
     child: Child,
     #[cfg(not(feature = "gst-native"))]
     stderr_buf: Arc<Mutex<String>>,
+    received_first_frame: bool,
     last_error: Option<String>,
+}
+
+#[cfg(all(feature = "gst-native", target_os = "windows"))]
+fn launch_usb_native_windows(
+    prop_name: Option<&str>,
+    prop_val: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Result<(gstreamer::Pipeline, gstreamer_app::AppSink)> {
+    use gstreamer::prelude::*;
+    let spec = format!(
+        "mfvideosrc name=sl_usb_src ! queue leaky=downstream max-size-buffers=2 ! decodebin ! videoconvert ! videoscale ! videorate ! video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 ! appsink name=sl_sink drop=true max-buffers=1 sync=false"
+    );
+    info!(pipeline = %spec, prop = ?prop_name, "Starting native Windows USB mfvideosrc pipeline");
+    let element = gstreamer::parse::launch(&spec)
+        .with_context(|| format!("failed parsing GStreamer USB pipeline: {spec}"))?;
+    let pipeline = element
+        .downcast::<gstreamer::Pipeline>()
+        .map_err(|_| anyhow!("parsed GStreamer element is not a Pipeline"))?;
+    if let (Some(k), Some(v)) = (prop_name, prop_val) {
+        let src = pipeline
+            .by_name("sl_usb_src")
+            .ok_or_else(|| anyhow!("missing sl_usb_src element"))?;
+        // Set property directly via GObject API to avoid backslash escaping bugs in parse::launch
+        src.set_property(k, v);
+    }
+    let appsink = pipeline
+        .by_name("sl_sink")
+        .ok_or_else(|| anyhow!("missing sl_sink appsink"))?
+        .downcast::<gstreamer_app::AppSink>()
+        .map_err(|_| anyhow!("sl_sink is not an AppSink"))?;
+
+    if let Err(err) = pipeline.set_state(gstreamer::State::Playing) {
+        let bus_err = drain_bus_error(&pipeline);
+        let _ = pipeline.set_state(gstreamer::State::Null);
+        let msg = bus_err
+            .map(|raw| format_gst_error_hint(&raw))
+            .unwrap_or_else(|| format_gst_error_hint(&err.to_string()));
+        return Err(anyhow!(msg));
+    }
+
+    Ok((pipeline, appsink))
 }
 
 impl GstFrameSource {
@@ -370,6 +415,50 @@ impl GstFrameSource {
         {
             use gstreamer::prelude::*;
             gstreamer::init().context("failed initializing GStreamer")?;
+
+            #[cfg(target_os = "windows")]
+            if let VideoSourceConfig::Usb { device_id, device_name, .. } = source {
+                let trimmed_id = device_id.trim();
+                let trimmed_name = device_name.trim();
+                let (primary_prop, primary_val) = if trimmed_id.is_empty() || trimmed_id == "0" {
+                    (None, None)
+                } else if trimmed_id.starts_with(r"\\") || trimmed_id.starts_with("@device:") {
+                    (Some("device-path"), Some(trimmed_id))
+                } else {
+                    (Some("device-name"), Some(trimmed_id))
+                };
+
+                let launched = match launch_usb_native_windows(primary_prop, primary_val, width, height, fps) {
+                    Ok(ok) => Ok(ok),
+                    Err(first_err) => {
+                        if primary_prop == Some("device-path")
+                            && !trimmed_name.is_empty()
+                            && trimmed_name != trimmed_id
+                        {
+                            info!(
+                                device_name = %trimmed_name,
+                                error = %first_err,
+                                "mfvideosrc device-path failed; retrying with device-name"
+                            );
+                            launch_usb_native_windows(Some("device-name"), Some(trimmed_name), width, height, fps)
+                        } else {
+                            Err(first_err)
+                        }
+                    }
+                };
+                let (pipeline, appsink) = launched?;
+                return Ok(Self {
+                    width,
+                    height,
+                    decoder_label,
+                    hw_accelerated,
+                    pipeline,
+                    appsink,
+                    received_first_frame: false,
+                    last_error: None,
+                });
+            }
+
             let spec = format!(
                 "{base_pipeline} ! appsink name=sl_sink drop=true max-buffers=1 sync=false"
             );
@@ -401,6 +490,7 @@ impl GstFrameSource {
                 hw_accelerated,
                 pipeline,
                 appsink,
+                received_first_frame: false,
                 last_error: None,
             })
         }
@@ -440,6 +530,7 @@ impl GstFrameSource {
                 hw_accelerated,
                 child,
                 stderr_buf,
+                received_first_frame: false,
                 last_error: None,
             })
         }
@@ -467,19 +558,23 @@ impl GstFrameSource {
         self.last_error.take()
     }
 
-    pub fn next_frame(&mut self) -> Option<CapturedFrame> {
+    pub fn next_frame(&mut self, stop_rx: &watch::Receiver<bool>) -> Option<CapturedFrame> {
         #[cfg(feature = "gst-native")]
         {
-            // Allow up to 1.5s for cold USB/RTSP startup frames while polling the bus every 150ms
-            // so genuine hardware/busy errors surface immediately instead of stalling.
-            for _ in 0..10 {
+            // Allow up to 5.0s for cold USB/RTSP startup frame, then 2.5s steady-state,
+            // polling stop_rx & bus every 100ms so shutdown and hardware errors are immediate.
+            let max_iters = if self.received_first_frame { 25 } else { 50 };
+            for _ in 0..max_iters {
+                if *stop_rx.borrow() {
+                    return None;
+                }
                 if let Some(raw) = drain_bus_error(&self.pipeline) {
                     self.last_error = Some(format_gst_error_hint(&raw));
                     return None;
                 }
                 if let Some(sample) = self
                     .appsink
-                    .try_pull_sample(gstreamer::ClockTime::from_mseconds(150))
+                    .try_pull_sample(gstreamer::ClockTime::from_mseconds(100))
                 {
                     let buffer = sample.buffer()?;
                     let map = buffer.map_readable().ok()?;
@@ -487,6 +582,7 @@ impl GstFrameSource {
                     if map.len() < expected {
                         return None;
                     }
+                    self.received_first_frame = true;
                     return Some(CapturedFrame {
                         width: self.width,
                         height: self.height,
@@ -502,15 +598,21 @@ impl GstFrameSource {
 
         #[cfg(not(feature = "gst-native"))]
         {
+            if *stop_rx.borrow() {
+                return None;
+            }
             let frame_bytes = (self.width * self.height * 4) as usize;
             let mut buf = vec![0u8; frame_bytes];
             let stdout = self.child.stdout.as_mut()?;
             match stdout.read_exact(&mut buf) {
-                Ok(()) => Some(CapturedFrame {
-                    width: self.width,
-                    height: self.height,
-                    bgra: buf,
-                }),
+                Ok(()) => {
+                    self.received_first_frame = true;
+                    Some(CapturedFrame {
+                        width: self.width,
+                        height: self.height,
+                        bgra: buf,
+                    })
+                }
                 Err(err) => {
                     let stderr_hint = self
                         .stderr_buf

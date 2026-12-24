@@ -243,9 +243,12 @@ describe("App end-to-end user workflows (Desktop Studio & Mobile PWA, happy & fa
     await waitFor(() => expect(screen.getByText(/Calibrated \(mock\): latency 155 ms/i)).toBeInTheDocument());
     expect(ptzCal).toHaveBeenCalledTimes(2);
 
-    // PTZ Tab
+    // PTZ Tab (shows target protocol header, handles error alert & Stop/Preset/Zoom)
+    ptzStop.mockRejectedValueOnce(new Error("HTTP 502: Camera unreachable"));
     fireEvent.click(screen.getByRole("button", { name: "PTZ" }));
+    expect(screen.getByText("PTZ Target")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Stop All" }));
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("HTTP 502: Camera unreachable"));
     fireEvent.click(screen.getByRole("button", { name: "#1 Wide Stage" }));
     const zoomBtn = screen.getByRole("button", { name: /Zoom In/i });
     zoomBtn.setPointerCapture = vi.fn();

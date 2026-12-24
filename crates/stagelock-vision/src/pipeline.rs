@@ -8,6 +8,7 @@ use std::time::Instant;
 use stagelock_core::{DetectedSubject, TrackingState};
 
 use crate::cmc::CameraMotionCompensator;
+use crate::fallback_detector::FallbackSubjectDetector;
 use crate::onnx_engine::{default_models_dir, OnnxVisionEngine, VisionEngineStatus};
 use crate::reid::extract_spatial_hsv_descriptor;
 use crate::sharpness::compute_subject_face_sharpness;
@@ -25,6 +26,8 @@ pub struct CameraVisionPipeline {
     engine: OnnxVisionEngine,
     cmc: CameraMotionCompensator,
     tracker: BotSortTracker,
+    fallback_detector: FallbackSubjectDetector,
+    pending_click_seed: Option<(f32, f32)>,
 }
 
 impl CameraVisionPipeline {
@@ -38,6 +41,8 @@ impl CameraVisionPipeline {
             engine: OnnxVisionEngine::load_from_dir(models_dir),
             cmc: CameraMotionCompensator::new(),
             tracker: BotSortTracker::new(),
+            fallback_detector: FallbackSubjectDetector::new(),
+            pending_click_seed: None,
         }
     }
 
@@ -46,20 +51,28 @@ impl CameraVisionPipeline {
     }
 
     pub fn lock_track(&mut self, track_id: u64) -> Option<u64> {
+        self.pending_click_seed = None;
         self.tracker.lock_track(track_id)
     }
 
     pub fn lock_at_point(&mut self, norm_x: f32, norm_y: f32) -> Option<u64> {
-        self.tracker.lock_at_point(norm_x, norm_y)
+        if let Some(tid) = self.tracker.lock_at_point(norm_x, norm_y) {
+            self.pending_click_seed = None;
+            return Some(tid);
+        }
+        self.pending_click_seed = Some((norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0)));
+        None
     }
 
     pub fn clear_lock(&mut self) {
+        self.pending_click_seed = None;
+        self.fallback_detector.clear_click_target();
         self.tracker.clear_lock();
     }
 
-    /// Process a BGRA video frame. If `seeded_detections` is provided (e.g., synthetic demo stage
-    /// when ONNX detector weights aren't installed yet), those boxes are fed through the real
-    /// spatial Re-ID, face-ROI Tenengrad sharpness, CMC, and BoT-SORT identity-gating pipeline!
+    /// Process a BGRA video frame. If `seeded_detections` is provided (e.g., synthetic demo stage),
+    /// those boxes are fed through Re-ID, sharpness, CMC, and BoT-SORT. Otherwise, when no ONNX
+    /// detector is loaded, the built-in fallback motion & click-to-track detector runs automatically.
     pub fn process_frame(
         &mut self,
         bgra: &[u8],
@@ -70,20 +83,36 @@ impl CameraVisionPipeline {
     ) -> VisionFrameOutput {
         let t0 = Instant::now();
 
-        let mut dets = if self.engine.has_neural_detector() {
-            self.engine.detect_persons(bgra, width, height)
+        // Camera Motion Compensation estimated early so fallback click-tracker can compensate camera pan/tilt
+        let pending_seed = self.pending_click_seed.take();
+        let (cmc_dx, cmc_dy, mut dets, seeded_lock_box) = if self.engine.has_neural_detector() {
+            let d = self.engine.detect_persons(bgra, width, height);
+            let fg: Vec<_> = d.iter().map(|x| x.bbox).collect();
+            let (dx, dy) = self.cmc.estimate_shift(bgra, width, height, &fg);
+            (dx, dy, d, None)
+        } else if let Some(s) = seeded_detections {
+            let fg: Vec<_> = s.iter().map(|x| x.bbox).collect();
+            let (dx, dy) = self.cmc.estimate_shift(bgra, width, height, &fg);
+            (dx, dy, s, None)
         } else {
-            seeded_detections.unwrap_or_default()
+            let (dx, dy) = self.cmc.estimate_shift(bgra, width, height, &[]);
+            if let Some((sx, sy)) = pending_seed {
+                let seed_det = self
+                    .fallback_detector
+                    .seed_click_target(bgra, width, height, sx, sy);
+                let d = seed_det.into_iter().collect::<Vec<_>>();
+                (dx, dy, d, Some((sx, sy)))
+            } else {
+                let d = self.fallback_detector.detect(bgra, width, height, dx, dy);
+                (dx, dy, d, None)
+            }
         };
 
         // Enrich each detection with Pose (if neural model loaded), Re-ID embedding (OSNet or Spatial HSV),
         // and Face-ROI Tenengrad focus sharpness!
         let mut sharpness_vals = Vec::with_capacity(dets.len());
-        let mut fg_boxes = Vec::with_capacity(dets.len());
 
         for det in &mut dets {
-            fg_boxes.push(det.bbox);
-
             if det.keypoints.is_empty() {
                 det.keypoints = self.engine.estimate_pose(bgra, width, height, &det.bbox);
             }
@@ -99,13 +128,23 @@ impl CameraVisionPipeline {
             sharpness_vals.push(Some(sharp));
         }
 
-        // Camera Motion Compensation on background tiles (masking out foreground subjects)
-        let (cmc_dx, cmc_dy) = self.cmc.estimate_shift(bgra, width, height, &fg_boxes);
-
         // BoT-SORT association + overlap-frozen operator identity gate
-        let snap = self
+        let mut snap = self
             .tracker
             .step(dets, &sharpness_vals, cmc_dx, cmc_dy, auto_track_enabled);
+
+        // If user clicked empty background to seed a visual target, immediately lock that new track
+        if let Some((sx, sy)) = seeded_lock_box {
+            if let Some(tid) = self.tracker.lock_at_point(sx, sy) {
+                snap.locked_track_id = Some(tid);
+                if auto_track_enabled {
+                    snap.tracking_state = TrackingState::Locked;
+                }
+                for subj in &mut snap.subjects {
+                    subj.is_locked = subj.track_id == tid;
+                }
+            }
+        }
 
         let locked_face_sharpness = snap
             .subjects
@@ -172,5 +211,13 @@ mod tests {
         pipe.clear_lock();
         let out3 = pipe.process_frame(&frame, w, h, false, None);
         assert_eq!(out3.tracking_state, TrackingState::Idle);
+
+        // Click-to-track seeding on empty track list works seamlessly on real-camera frames without ONNX
+        let mut click_pipe = CameraVisionPipeline::new_default();
+        assert!(click_pipe.lock_at_point(0.40, 0.45).is_none());
+        let seeded = click_pipe.process_frame(&frame, w, h, true, None);
+        assert_eq!(seeded.tracking_state, TrackingState::Locked);
+        assert!(seeded.locked_track_id.is_some());
+        click_pipe.clear_lock();
     }
 }

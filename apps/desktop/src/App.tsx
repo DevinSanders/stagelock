@@ -62,6 +62,9 @@ export const App: React.FC = () => {
   const [calibrating, setCalibrating] = useState(false);
   const [calReport, setCalReport] = useState<CalibrationReport | null>(null);
   const [calError, setCalError] = useState<string | null>(null);
+  const [ptzError, setPtzError] = useState<string | null>(null);
+  const [streamRev, setStreamRev] = useState(0);
+  const [tileRetryByCam, setTileRetryByCam] = useState<Record<string, number>>({});
 
   // When returning from compact to desktop, switch off the mobile-only "multiview" inspector tab
   useEffect(() => {
@@ -275,11 +278,29 @@ export const App: React.FC = () => {
     ? `${capabilities.gpu_names[0]} · ${capabilities.decode_backend.replace(/_/g, " ").toUpperCase()}`
     : capabilities?.decode_backend ?? "Probing GPU...";
 
+  const formatPtzSummary = (cam: CameraConfig): string => {
+    const p = cam.ptz;
+    if (p.protocol === "none") return "None (Fixed Camera)";
+    if ("host" in p) return `${p.protocol.replace(/_/g, " ").toUpperCase()} · ${p.host}:${p.port}`;
+    return p.protocol.replace(/_/g, " ").toUpperCase();
+  };
+
+  const runPtzAction = async (fn: () => Promise<unknown>) => {
+    setPtzError(null);
+    try {
+      await fn();
+    } catch (err) {
+      setPtzError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const renderMultiviewTiles = (thumbFps: number) => (
     <div className="multiview-strip">
       {cameras.map((cam) => {
         const t = telemetryByCam[cam.id];
         const isSelected = cam.id === selectedCamera?.id;
+        const retry = tileRetryByCam[cam.id] ?? 0;
+        const tileSrc = `${mjpegStreamUrl(cam.id, thumbFps)}&r=${streamRev}-${retry}`;
         return (
           <div
             key={cam.id}
@@ -293,7 +314,16 @@ export const App: React.FC = () => {
             onContextMenu={(e) => openCameraContextMenu(e, cam)}
           >
             <div className="cam-tile-video">
-              <img src={mjpegStreamUrl(cam.id, thumbFps)} alt={cam.name} draggable={false} />
+              <img
+                src={tileSrc}
+                alt={cam.name}
+                draggable={false}
+                onError={() => {
+                  window.setTimeout(() => {
+                    setTileRetryByCam((prev) => ({ ...prev, [cam.id]: (prev[cam.id] ?? 0) + 1 }));
+                  }, 1000);
+                }}
+              />
             </div>
             <div className="cam-tile-meta">
               <span className="cam-tile-title">{cam.name}</span>
@@ -726,12 +756,41 @@ export const App: React.FC = () => {
               )}
 
               {tab === "ptz" && (
-                <PtzJoystick
-                  presets={selectedCamera.presets}
-                  onMove={(p, t, z) => void api.ptzMove(selectedCamera.id, p, t, z)}
-                  onStop={() => void api.ptzStop(selectedCamera.id)}
-                  onPreset={(action, slot) => void api.ptzPreset(selectedCamera.id, action, slot)}
-                />
+                <>
+                  <div className="section">
+                    <div className="section-title">
+                      <span>PTZ Target</span>
+                      <button
+                        type="button"
+                        className="btn small"
+                        onClick={() => openEditCamera(selectedCamera)}
+                      >
+                        Edit PTZ…
+                      </button>
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: selectedCamera.ptz.protocol === "none" ? "#fcd34d" : "#cbd5e1",
+                      }}
+                    >
+                      {formatPtzSummary(selectedCamera)}
+                    </div>
+                    {ptzError && (
+                      <div role="alert" style={{ fontSize: 11.5, color: "#fca5a5", marginTop: 4 }}>
+                        PTZ error: {ptzError}
+                      </div>
+                    )}
+                  </div>
+                  <PtzJoystick
+                    presets={selectedCamera.presets}
+                    onMove={(p, t, z) => void runPtzAction(() => api.ptzMove(selectedCamera.id, p, t, z))}
+                    onStop={() => void runPtzAction(() => api.ptzStop(selectedCamera.id))}
+                    onPreset={(action, slot) =>
+                      void runPtzAction(() => api.ptzPreset(selectedCamera.id, action, slot))
+                    }
+                  />
+                </>
               )}
 
               {tab === "multiview" && isCompact && (
@@ -964,6 +1023,7 @@ export const App: React.FC = () => {
 
       {showAddModal && (
         <AddCameraModal
+          key={editingCamera?.id ?? "new"}
           initialCamera={editingCamera}
           onClose={() => {
             setShowAddModal(false);
@@ -973,9 +1033,12 @@ export const App: React.FC = () => {
             if (isEdit) {
               const updated = await api.updateCamera(cam.id, cam);
               patchCameraLocal(updated);
+              setStreamRev((r) => r + 1);
+              setPtzError(null);
               await loadCameras();
             } else {
               const created = await api.createCamera(cam);
+              setStreamRev((r) => r + 1);
               await loadCameras();
               setSelectedId(created.id);
             }

@@ -86,7 +86,7 @@ export const AddCameraModal: React.FC<Props> = ({
   const isEdit = Boolean(initialCamera);
   const initSrc = initialSourceField(initialCamera);
   const initPtz = initialPtzField(initialCamera);
-  const skipFirstSourceEffect = useRef(isEdit);
+  const userTouchedPtz = useRef(false);
 
   const [name, setName] = useState(initialCamera?.name ?? "Camera 3");
   const [sourceKind, setSourceKind] = useState<string>(initSrc.sourceKind);
@@ -107,7 +107,7 @@ export const AddCameraModal: React.FC<Props> = ({
   const [onvifDevices, setOnvifDevices] = useState<OnvifDiscoveredDevice[]>([]);
   const [onvifScanning, setOnvifScanning] = useState(false);
   const [onvifHost, setOnvifHost] = useState(initSrc.onvifHost);
-  const [onvifPort, setOnvifPort] = useState(initSrc.onvifPort);
+  const [onvifPortInput, setOnvifPortInput] = useState(String(initSrc.onvifPort));
   const [onvifUser, setOnvifUser] = useState(initSrc.onvifUser);
   const [onvifPass, setOnvifPass] = useState(initSrc.onvifPass);
   const [onvifProfileToken, setOnvifProfileToken] = useState<string | null>(initPtz.onvifProfileToken);
@@ -119,7 +119,7 @@ export const AddCameraModal: React.FC<Props> = ({
 
   const [ptzKind, setPtzKind] = useState<string>(initPtz.ptzKind);
   const [ptzHost, setPtzHost] = useState(initPtz.ptzHost);
-  const [ptzPort, setPtzPort] = useState(initPtz.ptzPort);
+  const [ptzPortInput, setPtzPortInput] = useState(String(initPtz.ptzPort));
   const [ptzUser, setPtzUser] = useState(initPtz.ptzUser);
   const [ptzPass, setPtzPass] = useState(initPtz.ptzPass);
 
@@ -142,12 +142,24 @@ export const AddCameraModal: React.FC<Props> = ({
     }
   };
 
+  const parsePort = (raw: string, fallback: number): number => {
+    const n = Number(raw.trim());
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : fallback;
+  };
+
+  const defaultPortForPtz = (kind: string): number => {
+    if (kind === "visca_ip_sony") return 52381;
+    if (kind === "visca_ip_raw_tcp") return 5678;
+    if (kind === "visca_ip_raw_udp") return 1259;
+    return 80;
+  };
+
   const scanUsb = async (preserveExisting = false) => {
     setUsbScanning(true);
     try {
       const res = await api.discoverUsb();
       setUsbDevices(res.devices);
-      if (!preserveExisting && res.devices.length > 0) {
+      if (!preserveExisting && !usbId && res.devices.length > 0) {
         setUsbId(res.devices[0].device_id);
         setName(res.devices[0].name);
         const w = Math.min(res.devices[0].max_width, 1920);
@@ -171,9 +183,9 @@ export const AddCameraModal: React.FC<Props> = ({
         if (!preserveExisting) {
           const first = res.devices[0];
           setOnvifHost(first.host);
-          setOnvifPort(first.port);
+          setOnvifPortInput(String(first.port));
           setPtzHost(first.host);
-          setPtzPort(first.port);
+          setPtzPortInput(String(first.port));
           setName(first.name);
         }
         setOnvifStatus(`Found ${res.devices.length} ONVIF camera(s)`);
@@ -189,18 +201,20 @@ export const AddCameraModal: React.FC<Props> = ({
 
   const resolveOnvif = async () => {
     setOnvifStatus("Querying ONVIF GetProfiles & GetStreamUri...");
+    const resolvedPort = parsePort(onvifPortInput, 80);
     try {
       const info = await api.resolveOnvif({
-        host: onvifHost,
-        port: onvifPort,
+        host: onvifHost.trim(),
+        port: resolvedPort,
         username: onvifUser,
         password: onvifPass,
       });
       setOnvifProfileToken(info.profile_token);
       if (info.rtsp_uri) setRtspUrl(info.rtsp_uri);
+      userTouchedPtz.current = true;
       setPtzKind("onvif");
-      setPtzHost(onvifHost);
-      setPtzPort(onvifPort);
+      setPtzHost(onvifHost.trim());
+      setPtzPortInput(String(resolvedPort));
       setPtzUser(onvifUser);
       setPtzPass(onvifPass);
       setOnvifStatus(`Resolved profile '${info.profile_token}'${info.rtsp_uri ? ` → ${info.rtsp_uri}` : ""}`);
@@ -209,27 +223,30 @@ export const AddCameraModal: React.FC<Props> = ({
     }
   };
 
-  useEffect(() => {
-    if (skipFirstSourceEffect.current) {
-      skipFirstSourceEffect.current = false;
-      if (sourceKind === "ndi") void scanNdi(true);
-      else if (sourceKind === "usb") void scanUsb(true);
-      else if (sourceKind === "onvif") void scanOnvif(true);
-      return;
+  const handleSourceKindChange = (nextKind: string) => {
+    setSourceKind(nextKind);
+    if (!isEdit && !userTouchedPtz.current) {
+      if (nextKind === "ndi") {
+        setPtzKind("ndi");
+      } else if (nextKind === "usb") {
+        setPtzKind("none");
+      } else if (nextKind === "onvif") {
+        setPtzKind("onvif");
+        setPtzPortInput("80");
+      }
     }
+    if (nextKind === "ndi") void scanNdi(isEdit);
+    else if (nextKind === "usb") void scanUsb(isEdit);
+    else if (nextKind === "onvif") void scanOnvif(isEdit);
+  };
 
-    if (sourceKind === "ndi") {
-      setPtzKind("ndi");
-      void scanNdi(false);
-    } else if (sourceKind === "usb") {
-      setPtzKind("none");
-      void scanUsb(false);
-    } else if (sourceKind === "onvif") {
-      setPtzKind("onvif");
-      setPtzPort(80);
-      void scanOnvif(false);
-    }
-  }, [sourceKind]);
+  useEffect(() => {
+    if (sourceKind === "ndi") void scanNdi(isEdit);
+    else if (sourceKind === "usb") void scanUsb(isEdit);
+    else if (sourceKind === "onvif") void scanOnvif(isEdit);
+    // Intentionally run non-destructive discovery once on mount (safe under React.StrictMode)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -251,8 +268,8 @@ export const AddCameraModal: React.FC<Props> = ({
       case "onvif":
         source = {
           kind: "onvif",
-          host: onvifHost,
-          port: onvifPort,
+          host: onvifHost.trim(),
+          port: parsePort(onvifPortInput, 80),
           username: onvifUser,
           password: onvifPass,
           resolved_rtsp_url: rtspUrl || null,
@@ -287,35 +304,37 @@ export const AddCameraModal: React.FC<Props> = ({
         break;
     }
 
+    const trimmedPtzHost = ptzHost.trim();
+    const resolvedPtzPort = parsePort(ptzPortInput, defaultPortForPtz(ptzKind));
     let ptz: PtzConfig;
     switch (ptzKind) {
       case "ndi":
         ptz = { protocol: "ndi" };
         break;
       case "visca_ip_sony":
-        ptz = { protocol: "visca_ip_sony", host: ptzHost, port: ptzPort };
+        ptz = { protocol: "visca_ip_sony", host: trimmedPtzHost, port: resolvedPtzPort };
         break;
       case "visca_ip_raw_tcp":
-        ptz = { protocol: "visca_ip_raw_tcp", host: ptzHost, port: ptzPort };
+        ptz = { protocol: "visca_ip_raw_tcp", host: trimmedPtzHost, port: resolvedPtzPort };
         break;
       case "visca_ip_raw_udp":
-        ptz = { protocol: "visca_ip_raw_udp", host: ptzHost, port: ptzPort };
+        ptz = { protocol: "visca_ip_raw_udp", host: trimmedPtzHost, port: resolvedPtzPort };
         break;
       case "onvif":
         ptz = {
           protocol: "onvif",
-          host: ptzHost,
-          port: ptzPort,
+          host: trimmedPtzHost,
+          port: resolvedPtzPort,
           username: ptzUser,
           password: ptzPass,
           profile_token: onvifProfileToken,
         };
         break;
       case "canon_xc":
-        ptz = { protocol: "canon_xc", host: ptzHost, port: ptzPort, username: ptzUser, password: ptzPass };
+        ptz = { protocol: "canon_xc", host: trimmedPtzHost, port: resolvedPtzPort, username: ptzUser, password: ptzPass };
         break;
       case "panasonic_aw":
-        ptz = { protocol: "panasonic_aw", host: ptzHost, port: ptzPort };
+        ptz = { protocol: "panasonic_aw", host: trimmedPtzHost, port: resolvedPtzPort };
         break;
       case "mock":
         ptz = { protocol: "mock" };
@@ -425,7 +444,7 @@ export const AddCameraModal: React.FC<Props> = ({
 
         <div className="field">
           <label>Video Source Protocol</label>
-          <select value={sourceKind} onChange={(e) => setSourceKind(e.target.value)}>
+          <select value={sourceKind} onChange={(e) => handleSourceKindChange(e.target.value)}>
             <option value="ndi">NDI® / NDI|HX Network Source</option>
             <option value="onvif">ONVIF Profile S/T (Auto-Discover + RTSP)</option>
             <option value="rtsp">RTSP / RTP IP Camera</option>
@@ -482,14 +501,14 @@ export const AddCameraModal: React.FC<Props> = ({
             </div>
             {onvifDevices.length > 0 && (
               <select
-                value={`${onvifHost}:${onvifPort}`}
+                value={`${onvifHost}:${onvifPortInput}`}
                 onChange={(e) => {
                   const picked = onvifDevices.find((d) => `${d.host}:${d.port}` === e.target.value);
                   if (picked) {
                     setOnvifHost(picked.host);
-                    setOnvifPort(picked.port);
+                    setOnvifPortInput(String(picked.port));
                     setPtzHost(picked.host);
-                    setPtzPort(picked.port);
+                    setPtzPortInput(String(picked.port));
                     if (!isEdit) setName(picked.name);
                   }
                 }}
@@ -503,7 +522,7 @@ export const AddCameraModal: React.FC<Props> = ({
             )}
             <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 8 }}>
               <input type="text" placeholder="IP / Host" value={onvifHost} onChange={(e) => setOnvifHost(e.target.value)} />
-              <input type="number" placeholder="Port" value={onvifPort} onChange={(e) => setOnvifPort(Number(e.target.value))} />
+              <input type="text" inputMode="numeric" placeholder="Port" value={onvifPortInput} onChange={(e) => setOnvifPortInput(e.target.value)} />
             </div>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <input type="text" placeholder="Username" value={onvifUser} onChange={(e) => setOnvifUser(e.target.value)} />
@@ -617,16 +636,17 @@ export const AddCameraModal: React.FC<Props> = ({
             value={ptzKind}
             onChange={(e) => {
               const v = e.target.value;
+              userTouchedPtz.current = true;
               setPtzKind(v);
-              if (v === "visca_ip_sony") setPtzPort(52381);
-              if (v === "visca_ip_raw_tcp") setPtzPort(5678);
-              if (v === "visca_ip_raw_udp") setPtzPort(1259);
-              if (v === "onvif" || v === "canon_xc" || v === "panasonic_aw") setPtzPort(80);
+              if (v === "visca_ip_sony") setPtzPortInput("52381");
+              if (v === "visca_ip_raw_tcp") setPtzPortInput("5678");
+              if (v === "visca_ip_raw_udp") setPtzPortInput("1259");
+              if (v === "onvif" || v === "canon_xc" || v === "panasonic_aw") setPtzPortInput("80");
             }}
           >
-            <option value="visca_ip_raw_tcp">VISCA over IP — Raw TCP (PTZOptics / BirdDog / Marshall)</option>
-            <option value="visca_ip_sony">VISCA over IP — Sony UDP (Port 52381)</option>
-            <option value="visca_ip_raw_udp">VISCA over IP — Raw UDP (Port 1259)</option>
+            <option value="visca_ip_raw_tcp">VISCA over IP — Raw TCP (PTZOptics / BirdDog / Marshall, Port 5678)</option>
+            <option value="visca_ip_sony">VISCA over IP — UDP w/ 8-byte Header (Sony / Modern PTZ, Port 52381)</option>
+            <option value="visca_ip_raw_udp">VISCA over IP — Raw UDP (No Header, Default Port 1259)</option>
             <option value="ndi">NDI® Native PTZ</option>
             <option value="onvif">ONVIF Profile S/T (PTZ + Imaging)</option>
             <option value="canon_xc">Canon XC Protocol (CR-N100/300/500/700)</option>
@@ -641,11 +661,26 @@ export const AddCameraModal: React.FC<Props> = ({
             <div style={{ display: "grid", gridTemplateColumns: "2fr 1fr", gap: 10 }}>
               <div className="field">
                 <label>Camera IP / Host</label>
-                <input type="text" value={ptzHost} onChange={(e) => setPtzHost(e.target.value)} />
+                <input
+                  type="text"
+                  value={ptzHost}
+                  onChange={(e) => {
+                    userTouchedPtz.current = true;
+                    setPtzHost(e.target.value);
+                  }}
+                />
               </div>
               <div className="field">
                 <label>Port</label>
-                <input type="number" value={ptzPort} onChange={(e) => setPtzPort(Number(e.target.value))} />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={ptzPortInput}
+                  onChange={(e) => {
+                    userTouchedPtz.current = true;
+                    setPtzPortInput(e.target.value);
+                  }}
+                />
               </div>
             </div>
             {(ptzKind === "onvif" || ptzKind === "canon_xc") && (

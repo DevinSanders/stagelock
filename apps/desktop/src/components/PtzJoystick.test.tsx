@@ -27,12 +27,20 @@ describe("PtzJoystick (user pointer drag, zoom hold, presets recall & store)", (
     expect(onMove).not.toHaveBeenCalled();
 
     // Drag far right-up beyond maxR (50px) -> clamps to pan=1, tilt=0
+    vi.spyOn(performance, "now").mockReturnValue(1000);
     fireEvent.pointerDown(pad, { pointerId: 1, clientX: 250, clientY: 70 });
     expect(onMove).toHaveBeenLastCalledWith(1, 0, 0);
 
-    // Move inside radius
+    // Move inside throttle window (<55ms) updates knob visually without flooding onMove
+    vi.spyOn(performance, "now").mockReturnValue(1020);
+    fireEvent.pointerMove(pad, { pointerId: 1, clientX: 70, clientY: 45 });
+    expect(onMove).toHaveBeenCalledTimes(1);
+
+    // Move after throttle window (>=55ms) dispatches onMove
+    vi.spyOn(performance, "now").mockReturnValue(1100);
     fireEvent.pointerMove(pad, { pointerId: 1, clientX: 70, clientY: 45 });
     expect(onMove).toHaveBeenLastCalledWith(0, 0.5, 0);
+    vi.restoreAllMocks();
 
     // Context menu prevented
     const ctx = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });

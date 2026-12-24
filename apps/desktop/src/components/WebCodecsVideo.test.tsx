@@ -181,5 +181,58 @@ describe("WebCodecsVideo (GPU H.264 happy path & automatic MJPEG failure fallbac
       errorCb?.();
     });
     expect(screen.getByAltText("C5")).toBeInTheDocument();
+
+    // 6. MJPEG fallback retries cleanly on image load error
+    const img = screen.getByAltText("C5") as HTMLImageElement;
+    fireEvent_error(img);
+    act(() => {
+      vi.advanceTimersByTime(1100);
+    });
+    expect(img.src).toContain("-1");
+  });
+
+  it("checks VideoDecoder.isConfigSupported (hw -> sw -> fallback) and reconnects closed WS after first frame", async () => {
+    vi.useFakeTimers();
+    const isConfigSupported = vi
+      .fn()
+      .mockResolvedValueOnce({ supported: false })
+      .mockResolvedValueOnce({ supported: true });
+    let outputCb: ((f: { displayWidth: number; displayHeight: number; close: () => void }) => void) | null = null;
+    class SupportedDecoder {
+      static isConfigSupported = isConfigSupported;
+      state = "configured";
+      decodeQueueSize = 0;
+      constructor(init: { output: typeof outputCb }) {
+        outputCb = init.output;
+      }
+      configure() {}
+      decode() {
+        outputCb?.({ displayWidth: 640, displayHeight: 360, close: vi.fn() });
+      }
+      close() {}
+    }
+    vi.stubGlobal("VideoDecoder", SupportedDecoder);
+
+    render(<WebCodecsVideo cameraId="c6" cameraName="C6" streamKey="usb-1" />);
+    await act(async () => {
+      MockWebSocket.instances[0].onmessage?.({
+        data: JSON.stringify({ type: "config", codec: "avc1.42c01f", width: 640, height: 360 }),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+      MockWebSocket.instances[0].onmessage?.({ data: makeSlh2Packet(true, 640, 360, 1000) });
+    });
+    expect(isConfigSupported).toHaveBeenCalledTimes(2);
+
+    // Closing socket AFTER frame 1 schedules clean reconnect
+    act(() => {
+      MockWebSocket.instances[0].onclose?.();
+      vi.advanceTimersByTime(1100);
+    });
+    expect(MockWebSocket.instances.length).toBeGreaterThanOrEqual(2);
   });
 });
+
+function fireEvent_error(el: HTMLElement) {
+  el.dispatchEvent(new Event("error", { bubbles: false }));
+}

@@ -1,12 +1,17 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::driver::{FocusCommand, ImagingCommand, PtzDriver};
+
+/// Standard Sony VISCA-over-IP sequence number reset packet (sent once per session).
+const SONY_SEQ_RESET_PACKET: [u8; 9] = [0x02, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViscaTransport {
@@ -23,15 +28,19 @@ pub struct ViscaIpDriver {
     port: u16,
     transport: ViscaTransport,
     seq: AtomicU32,
+    sony_reset_sent: AtomicBool,
+    udp_socket: Mutex<Option<UdpSocket>>,
 }
 
 impl ViscaIpDriver {
     pub fn new(host: impl Into<String>, port: u16, transport: ViscaTransport) -> Self {
         Self {
-            host: host.into(),
+            host: host.into().trim().to_string(),
             port,
             transport,
             seq: AtomicU32::new(1),
+            sony_reset_sent: AtomicBool::new(false),
+            udp_socket: Mutex::new(None),
         }
     }
 
@@ -169,21 +178,40 @@ impl ViscaIpDriver {
     async fn send_payload(&self, raw_visca: &[u8]) -> Result<()> {
         let addr = format!("{}:{}", self.host, self.port);
         match self.transport {
-            ViscaTransport::SonyUdp => {
-                let seq = self.seq.fetch_add(1, Ordering::Relaxed);
-                let packet = Self::wrap_sony_header(raw_visca, seq);
-                let sock = UdpSocket::bind("0.0.0.0:0").await?;
-                sock.send_to(&packet, &addr).await?;
-                debug!(addr = %addr, seq, bytes = packet.len(), "Sent Sony VISCA UDP");
-            }
-            ViscaTransport::RawUdp => {
-                let sock = UdpSocket::bind("0.0.0.0:0").await?;
-                sock.send_to(raw_visca, &addr).await?;
-                debug!(addr = %addr, bytes = raw_visca.len(), "Sent Raw VISCA UDP");
+            ViscaTransport::SonyUdp | ViscaTransport::RawUdp => {
+                let mut guard = self.udp_socket.lock().await;
+                if guard.is_none() {
+                    *guard = Some(UdpSocket::bind("0.0.0.0:0").await?);
+                }
+                let sock = guard.as_ref().expect("udp_socket initialized");
+                // Drain pending ACK/Completion replies so camera responses never trigger ICMP unreachable floods
+                let mut drain_buf = [0u8; 64];
+                while sock.try_recv(&mut drain_buf).is_ok() {}
+
+                if self.transport == ViscaTransport::SonyUdp {
+                    if !self.sony_reset_sent.swap(true, Ordering::AcqRel) {
+                        sock.send_to(&SONY_SEQ_RESET_PACKET, &addr).await?;
+                        self.seq.store(1, Ordering::Release);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        while sock.try_recv(&mut drain_buf).is_ok() {}
+                    }
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    let packet = Self::wrap_sony_header(raw_visca, seq);
+                    sock.send_to(&packet, &addr).await?;
+                    debug!(addr = %addr, seq, bytes = packet.len(), "Sent Sony VISCA UDP");
+                } else {
+                    sock.send_to(raw_visca, &addr).await?;
+                    debug!(addr = %addr, bytes = raw_visca.len(), "Sent Raw VISCA UDP");
+                }
             }
             ViscaTransport::RawTcp => {
-                let mut stream = TcpStream::connect(&addr).await?;
-                stream.write_all(raw_visca).await?;
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut stream = TcpStream::connect(&addr).await?;
+                    stream.write_all(raw_visca).await?;
+                    Ok::<(), std::io::Error>(())
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("VISCA TCP timeout connecting to {addr}"))??;
                 debug!(addr = %addr, bytes = raw_visca.len(), "Sent Raw VISCA TCP");
             }
         }
@@ -340,25 +368,40 @@ mod tests {
 
     #[tokio::test]
     async fn visca_udp_and_tcp_transports_send_and_handle_tcp_failure() {
-        // Sony UDP loopback
+        // Sony UDP loopback: sends sequence reset packet first, then seq=1 command, reusing the same UDP socket
         let udp_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let udp_port = udp_srv.local_addr().unwrap().port();
-        let sony = ViscaIpDriver::new("127.0.0.1", udp_port, ViscaTransport::SonyUdp);
+        let sony = ViscaIpDriver::new(" 127.0.0.1 ", udp_port, ViscaTransport::SonyUdp);
         assert_eq!(sony.protocol_name(), "visca_ip_sony");
         sony.pan_tilt_speed(0.5, 0.2).await.unwrap();
         let mut buf = [0u8; 64];
-        let (n, _) = udp_srv.recv_from(&mut buf).await.unwrap();
+        let (n0, src0) = udp_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n0], &SONY_SEQ_RESET_PACKET);
+        let (n1, src1) = udp_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(src0, src1, "persistent UDP socket must be reused");
         assert_eq!(&buf[0..2], &[0x01, 0x00]);
-        assert_eq!(n, 8 + 9);
+        assert_eq!(u32::from_be_bytes(buf[4..8].try_into().unwrap()), 1);
+        assert_eq!(n1, 8 + 9);
+
+        // Reply packet back to driver socket gets drained cleanly on next send
+        udp_srv.send_to(&[0x01, 0x11, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x90, 0x41, 0xFF], src1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        sony.zoom_speed(0.3).await.unwrap();
+        let (n2, src2) = udp_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(src2, src1);
+        assert_eq!(u32::from_be_bytes(buf[4..8].try_into().unwrap()), 2);
+        assert_eq!(n2, 8 + 6);
 
         // Raw UDP loopback
         let raw_udp = ViscaIpDriver::new("127.0.0.1", udp_port, ViscaTransport::RawUdp);
         assert_eq!(raw_udp.protocol_name(), "visca_ip_raw_udp");
         raw_udp.zoom_speed(0.5).await.unwrap();
-        let (n, _) = udp_srv.recv_from(&mut buf).await.unwrap();
+        let (n, raw_src1) = udp_srv.recv_from(&mut buf).await.unwrap();
         assert_eq!(buf[0], 0x81);
         assert_eq!(n, 6);
         raw_udp.stop().await.unwrap();
+        let (_, raw_src2) = udp_srv.recv_from(&mut buf).await.unwrap();
+        assert_eq!(raw_src2, raw_src1, "raw UDP socket must be reused");
         raw_udp.focus(FocusCommand::OnePush).await.unwrap();
         raw_udp.recall_preset(1).await.unwrap();
         raw_udp.store_preset(2).await.unwrap();

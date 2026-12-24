@@ -4,6 +4,7 @@ import { mjpegStreamUrl, videoH264WsUrl } from "../api";
 interface Props {
   cameraId: string;
   cameraName: string;
+  streamKey?: string;
   maxFps?: number;
   onTransportChange?: (mode: "h264" | "mjpeg", encoder?: string) => void;
 }
@@ -15,6 +16,7 @@ interface Props {
 export const WebCodecsVideo: React.FC<Props> = ({
   cameraId,
   cameraName,
+  streamKey,
   maxFps,
   onTransportChange,
 }) => {
@@ -22,6 +24,8 @@ export const WebCodecsVideo: React.FC<Props> = ({
   const [useMjpeg, setUseMjpeg] = useState<boolean>(
     () => typeof window === "undefined" || typeof window.VideoDecoder === "undefined"
   );
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  const [mjpegRetry, setMjpegRetry] = useState(0);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.VideoDecoder === "undefined") {
@@ -37,6 +41,7 @@ export const WebCodecsVideo: React.FC<Props> = ({
     let sawKeyframe = false;
     let gotAnyFrame = false;
     let encoderName = "";
+    let reconnectTimer: number | null = null;
 
     const fallback = () => {
       if (disposed) return;
@@ -52,10 +57,13 @@ export const WebCodecsVideo: React.FC<Props> = ({
     const ws = new WebSocket(videoH264WsUrl(cameraId));
     ws.binaryType = "arraybuffer";
 
-    const ensureDecoder = (codec: string, width: number, height: number) => {
-      if (configuredCodec === codec && decoder && decoder.state === "configured") {
-        return;
-      }
+    const configureDecoderSync = (
+      codec: string,
+      width: number,
+      height: number,
+      hwAccel: HardwareAcceleration = "prefer-hardware"
+    ) => {
+      if (disposed) return;
       if (decoder) {
         try {
           decoder.close();
@@ -93,8 +101,49 @@ export const WebCodecsVideo: React.FC<Props> = ({
         codedWidth: width,
         codedHeight: height,
         optimizeForLatency: true,
-        hardwareAcceleration: "prefer-hardware",
+        hardwareAcceleration: hwAccel,
       });
+    };
+
+    const ensureDecoder = (codec: string, width: number, height: number) => {
+      if (configuredCodec === codec && decoder && decoder.state === "configured") {
+        return;
+      }
+      if (typeof VideoDecoder.isConfigSupported === "function") {
+        void (async () => {
+          try {
+            const hwCheck = await VideoDecoder.isConfigSupported({
+              codec,
+              codedWidth: width,
+              codedHeight: height,
+              optimizeForLatency: true,
+              hardwareAcceleration: "prefer-hardware",
+            });
+            if (disposed) return;
+            if (hwCheck.supported) {
+              configureDecoderSync(codec, width, height, "prefer-hardware");
+              return;
+            }
+            const swCheck = await VideoDecoder.isConfigSupported({
+              codec,
+              codedWidth: width,
+              codedHeight: height,
+              optimizeForLatency: true,
+              hardwareAcceleration: "no-preference",
+            });
+            if (disposed) return;
+            if (swCheck.supported) {
+              configureDecoderSync(codec, width, height, "no-preference");
+              return;
+            }
+            fallback();
+          } catch {
+            if (!disposed) configureDecoderSync(codec, width, height, "prefer-hardware");
+          }
+        })();
+        return;
+      }
+      configureDecoderSync(codec, width, height, "prefer-hardware");
     };
 
     ws.onmessage = (evt) => {
@@ -171,12 +220,20 @@ export const WebCodecsVideo: React.FC<Props> = ({
 
     ws.onerror = () => fallback();
     ws.onclose = () => {
-      if (!disposed && !gotAnyFrame) fallback();
+      if (disposed) return;
+      if (!gotAnyFrame) {
+        fallback();
+      } else {
+        reconnectTimer = window.setTimeout(() => {
+          if (!disposed) setReconnectNonce((n) => n + 1);
+        }, 1000);
+      }
     };
 
     return () => {
       disposed = true;
       window.clearTimeout(startupTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       try {
         ws.close();
       } catch {
@@ -190,15 +247,21 @@ export const WebCodecsVideo: React.FC<Props> = ({
         }
       }
     };
-  }, [cameraId, onTransportChange]);
+  }, [cameraId, streamKey, reconnectNonce, onTransportChange]);
 
   if (useMjpeg) {
+    const base = mjpegStreamUrl(cameraId, maxFps);
+    const sep = base.includes("?") ? "&" : "?";
+    const src = mjpegRetry > 0 || streamKey ? `${base}${sep}r=${encodeURIComponent(streamKey ?? "")}-${mjpegRetry}` : base;
     return (
       <img
         className="monitor-img"
-        src={mjpegStreamUrl(cameraId, maxFps)}
+        src={src}
         alt={cameraName}
         draggable={false}
+        onError={() => {
+          window.setTimeout(() => setMjpegRetry((r) => r + 1), 1000);
+        }}
       />
     );
   }

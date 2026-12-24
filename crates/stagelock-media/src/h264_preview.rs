@@ -48,11 +48,14 @@ pub struct H264EncoderSpec {
     pub hw_accelerated: bool,
 }
 
-/// Inspect installed GStreamer plugins and choose the lowest-latency permissive H.264 encoder.
-pub fn select_zero_latency_h264_encoder(
+/// Inspect installed GStreamer plugins and return all permissive zero-latency H.264 encoders
+/// in priority order (e.g. `nvh264enc` -> `mfh264enc` -> `openh264enc`).
+pub fn select_zero_latency_h264_encoders(
     preferred_backend: &HardwareAccelBackend,
-) -> Option<H264EncoderSpec> {
-    let gst_inspect = find_gst_binary("gst-inspect-1.0")?;
+) -> Vec<H264EncoderSpec> {
+    let Some(gst_inspect) = find_gst_binary("gst-inspect-1.0") else {
+        return Vec::new();
+    };
     let has_element = |name: &str| -> bool {
         Command::new(&gst_inspect)
             .arg(name)
@@ -64,7 +67,7 @@ pub fn select_zero_latency_h264_encoder(
     };
 
     if !has_element("h264parse") {
-        return None;
+        return Vec::new();
     }
 
     let mut candidates: Vec<(&'static str, &'static str, bool)> = Vec::new();
@@ -142,16 +145,31 @@ pub fn select_zero_latency_h264_encoder(
         ),
     ]);
 
+    let mut found = Vec::new();
+    let mut seen = Vec::new();
     for (name, frag, hw) in candidates {
+        if seen.contains(&name) {
+            continue;
+        }
+        seen.push(name);
         if has_element(name) {
-            return Some(H264EncoderSpec {
+            found.push(H264EncoderSpec {
                 element_name: name,
                 pipeline_fragment: frag.to_string(),
                 hw_accelerated: hw,
             });
         }
     }
-    None
+    found
+}
+
+/// Inspect installed GStreamer plugins and choose the lowest-latency permissive H.264 encoder.
+pub fn select_zero_latency_h264_encoder(
+    preferred_backend: &HardwareAccelBackend,
+) -> Option<H264EncoderSpec> {
+    select_zero_latency_h264_encoders(preferred_backend)
+        .into_iter()
+        .next()
 }
 
 /// Split an Annex-B H.264 byte buffer into individual NAL unit payloads (excluding start codes).
@@ -357,12 +375,14 @@ impl H264PreviewHub {
             }
         }
 
-        let spec = select_zero_latency_h264_encoder(&self.encode_backend)
-            .ok_or_else(|| anyhow!("No GStreamer zero-latency H.264 encoder available on host"))?;
+        let specs = select_zero_latency_h264_encoders(&self.encode_backend);
+        if specs.is_empty() {
+            return Err(anyhow!("No GStreamer zero-latency H.264 encoder available on host"));
+        }
 
         let (tx, rx) = broadcast::channel::<H264AccessUnit>(8);
         let last_keyframe: Arc<RwLock<Option<H264AccessUnit>>> = Arc::new(RwLock::new(None));
-        let encoder_name = spec.element_name.to_string();
+        let encoder_name = specs[0].element_name.to_string();
 
         {
             let mut guard = self.inner.write().await;
@@ -378,7 +398,7 @@ impl H264PreviewHub {
         let hub_inner = self.inner.clone();
 
         tokio::task::spawn_blocking(move || {
-            run_h264_encoder_worker(spec, raw_rx, stop_rx, tx, last_keyframe);
+            run_h264_encoder_worker(specs, raw_rx, stop_rx, tx, last_keyframe);
             if let Ok(mut guard) = hub_inner.try_write() {
                 *guard = None;
             }
@@ -393,53 +413,83 @@ impl H264PreviewHub {
 }
 
 fn run_h264_encoder_worker(
-    spec: H264EncoderSpec,
+    specs: Vec<H264EncoderSpec>,
     mut raw_rx: watch::Receiver<Option<RawBgraFrame>>,
     stop_rx: watch::Receiver<bool>,
     tx: broadcast::Sender<H264AccessUnit>,
     last_keyframe: Arc<RwLock<Option<H264AccessUnit>>>,
 ) {
-    // Wait up to 2s for first raw BGRA frame to determine dimensions & fps
+    // Wait up to 8s for first raw BGRA frame (covers cold USB/RTSP startup)
     let mut initial_frame = raw_rx.borrow().clone();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
     while initial_frame.is_none() && std::time::Instant::now() < deadline {
         if *stop_rx.borrow() || tx.receiver_count() == 0 {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
         initial_frame = raw_rx.borrow().clone();
     }
 
-    let Some(first) = initial_frame else {
+    let Some(mut current_first) = initial_frame else {
         return;
     };
 
-    info!(
-        encoder = spec.element_name,
-        hw = spec.hw_accelerated,
-        width = first.width,
-        height = first.height,
-        fps = first.fps,
-        "Starting lazy zero-latency H.264 preview encoder"
-    );
+    for spec in &specs {
+        if *stop_rx.borrow() || tx.receiver_count() == 0 {
+            break;
+        }
+        info!(
+            encoder = spec.element_name,
+            hw = spec.hw_accelerated,
+            width = current_first.width,
+            height = current_first.height,
+            fps = current_first.fps,
+            "Starting lazy zero-latency H.264 preview encoder"
+        );
 
-    #[cfg(feature = "gst-native")]
-    {
-        if let Err(err) = run_h264_gst_native(&spec, first, &mut raw_rx, &stop_rx, &tx, &last_keyframe)
-        {
-            warn!(encoder = spec.element_name, "Native H.264 preview encoder stopped: {err}");
+        loop {
+            if *stop_rx.borrow() || tx.receiver_count() == 0 {
+                return;
+            }
+            #[cfg(feature = "gst-native")]
+            let run_res = run_h264_gst_native(spec, current_first.clone(), &mut raw_rx, &stop_rx, &tx, &last_keyframe);
+            #[cfg(not(feature = "gst-native"))]
+            let run_res = run_h264_cli_bridge(spec, current_first.clone(), &mut raw_rx, &stop_rx, &tx, &last_keyframe);
+
+            match run_res {
+                Ok(()) => {
+                    // Check if encoder exited solely due to incoming frame resolution change
+                    if let Some(latest) = raw_rx.borrow().clone() {
+                        if (latest.width != current_first.width || latest.height != current_first.height)
+                            && !*stop_rx.borrow()
+                            && tx.receiver_count() > 0
+                        {
+                            info!(
+                                encoder = spec.element_name,
+                                new_width = latest.width,
+                                new_height = latest.height,
+                                "Reopening H.264 preview encoder for resolution change"
+                            );
+                            current_first = latest;
+                            continue;
+                        }
+                    }
+                    debug!(encoder = spec.element_name, "Lazy H.264 preview encoder exited");
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        encoder = spec.element_name,
+                        "H.264 preview encoder failed ({err}); trying next fallback encoder"
+                    );
+                    if let Some(latest) = raw_rx.borrow().clone() {
+                        current_first = latest;
+                    }
+                    break;
+                }
+            }
         }
     }
-
-    #[cfg(not(feature = "gst-native"))]
-    {
-        if let Err(err) = run_h264_cli_bridge(&spec, first, &mut raw_rx, &stop_rx, &tx, &last_keyframe)
-        {
-            warn!(encoder = spec.element_name, "H.264 bridge preview encoder stopped: {err}");
-        }
-    }
-
-    debug!(encoder = spec.element_name, "Lazy H.264 preview encoder exited");
 }
 
 #[cfg(feature = "gst-native")]
@@ -499,10 +549,28 @@ fn run_h264_gst_native(
 
     let _ = push_frame(&first);
     let mut last_ts_pushed = first.timestamp_us;
+    let bus = pipeline.bus();
+    let mut bus_error: Option<String> = None;
 
     while !*stop_rx.borrow() && tx.receiver_count() > 0 {
+        if let Some(ref b) = bus {
+            while let Some(msg) = b.pop() {
+                if let gstreamer::MessageView::Error(err) = msg.view() {
+                    let dbg = err.debug().unwrap_or_default();
+                    bus_error = Some(format!("{} {}", err.error(), dbg));
+                    break;
+                }
+            }
+            if bus_error.is_some() {
+                break;
+            }
+        }
+
         if let Some(frame) = raw_rx.borrow().clone() {
-            if frame.width == width && frame.height == height && frame.timestamp_us != last_ts_pushed {
+            if frame.width != width || frame.height != height {
+                break;
+            }
+            if frame.timestamp_us != last_ts_pushed {
                 last_ts_pushed = frame.timestamp_us;
                 if push_frame(&frame).is_err() {
                     break;
@@ -540,6 +608,9 @@ fn run_h264_gst_native(
 
     let _ = appsrc.end_of_stream();
     let _ = pipeline.set_state(gstreamer::State::Null);
+    if let Some(err_msg) = bus_error {
+        return Err(anyhow!(err_msg));
+    }
     Ok(())
 }
 
@@ -743,6 +814,11 @@ mod tests {
             HardwareAccelBackend::WindowsD3d11,
             HardwareAccelBackend::SoftwareCpu,
         ] {
+            let list = select_zero_latency_h264_encoders(&backend);
+            let mut names = std::collections::HashSet::new();
+            for spec in &list {
+                assert!(names.insert(spec.element_name), "encoder list must be deduplicated");
+            }
             let _ = select_zero_latency_h264_encoder(&backend);
         }
 

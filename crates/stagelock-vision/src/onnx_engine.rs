@@ -57,20 +57,34 @@ pub fn default_models_dir() -> PathBuf {
     cwd_models
 }
 
+fn resolve_model_file(models_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
+    for name in candidates {
+        let p = models_dir.join(name);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn probe_vision_status(models_dir: &Path) -> VisionEngineStatus {
-    let specs = [
-        ("detector", "rtmdet-s.onnx", "Apache-2.0"),
-        ("pose", "rtmpose-s.onnx", "Apache-2.0"),
-        ("reid", "osnet_x0_25.onnx", "MIT"),
+    let specs: [(&str, &[&str], &str); 3] = [
+        ("detector", &["rtmdet-s.onnx", "rtmdet_s.onnx"], "Apache-2.0"),
+        ("pose", &["rtmpose-s.onnx", "rtmpose_s.onnx"], "Apache-2.0"),
+        ("reid", &["osnet_x0_25.onnx"], "MIT"),
     ];
 
     let mut models = Vec::new();
-    for (role, filename, license) in specs {
-        let p = models_dir.join(filename);
-        let meta = std::fs::metadata(&p).ok();
+    for (role, filenames, license) in specs {
+        let found = resolve_model_file(models_dir, filenames);
+        let meta = found.as_ref().and_then(|p| std::fs::metadata(p).ok());
+        let display_name = found
+            .as_ref()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_else(|| filenames[0].to_string());
         models.push(ModelFileStatus {
             role: role.to_string(),
-            filename: filename.to_string(),
+            filename: display_name,
             license: license.to_string(),
             installed: meta.is_some(),
             size_bytes: meta.map(|m| m.len()),
@@ -122,11 +136,8 @@ impl OnnxVisionEngine {
         #[cfg(feature = "onnx")]
         {
             let _ = ort::init().commit();
-            let load_session = |filename: &str| -> Option<ort::session::Session> {
-                let path = models_dir.join(filename);
-                if !path.exists() {
-                    return None;
-                }
+            let load_session = |filenames: &[&str]| -> Option<ort::session::Session> {
+                let path = resolve_model_file(models_dir, filenames)?;
                 let builder = ort::session::Session::builder().ok()?.with_intra_threads(4).ok()?;
                 match builder.commit_from_file(&path) {
                     Ok(s) => {
@@ -140,9 +151,9 @@ impl OnnxVisionEngine {
                 }
             };
 
-            let detector = load_session("rtmdet-s.onnx");
-            let pose = load_session("rtmpose-s.onnx");
-            let reid = load_session("osnet_x0_25.onnx");
+            let detector = load_session(&["rtmdet-s.onnx", "rtmdet_s.onnx"]);
+            let pose = load_session(&["rtmpose-s.onnx", "rtmpose_s.onnx"]);
+            let reid = load_session(&["osnet_x0_25.onnx"]);
             return Self {
                 status,
                 detector,

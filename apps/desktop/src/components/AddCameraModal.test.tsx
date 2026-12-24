@@ -1,3 +1,4 @@
+import React from "react";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "../api";
@@ -226,13 +227,16 @@ describe("AddCameraModal (all video & PTZ protocols, discovery happy & failure p
     };
 
     const { container } = render(
-      <AddCameraModal initialCamera={existing} onClose={onClose} onSave={onSave} onDelete={onDelete} />
+      <React.StrictMode>
+        <AddCameraModal initialCamera={existing} onClose={onClose} onSave={onSave} onDelete={onDelete} />
+      </React.StrictMode>
     );
 
-    // Wait for USB scan to complete and verify existing camera name & PTZ were NOT clobbered
+    // Wait for USB scan to complete and verify existing camera name & PTZ were NOT clobbered (even under StrictMode!)
     await waitFor(() => expect(screen.getByText(/Cyt-FX4/)).toBeInTheDocument());
     expect(screen.getByDisplayValue("Stage USB Cam")).toBeInTheDocument();
     expect(screen.getByDisplayValue("10.0.0.50")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("5678")).toBeInTheDocument();
     expect(screen.getByText(/Saved Capture \(Saved\)/)).toBeInTheDocument();
 
     // Stray click on backdrop MUST NOT close the camera wizard while editing!
@@ -341,5 +345,81 @@ describe("AddCameraModal (all video & PTZ protocols, discovery happy & failure p
       />
     );
     expect(screen.getByDisplayValue("rtsp://10.0.1.30/live")).toBeInTheDocument();
+  });
+
+  it("preserves USB + VISCA over IP (UDP) settings under React.StrictMode and saves edited IP/port cleanly", async () => {
+    vi.spyOn(api, "discoverUsb").mockResolvedValue({
+      devices: [
+        {
+          device_id: "\\\\?\\usb#vid_04b4&pid_00f9#global",
+          name: "Cyt-FX4",
+          api: "mediafoundation",
+          max_width: 1920,
+          max_height: 1080,
+        },
+      ],
+    });
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const usbViscaCam = {
+      id: "cam-cyt-fx4",
+      name: "Cyt-FX4",
+      enabled: true,
+      source: {
+        kind: "usb" as const,
+        device_id: "\\\\?\\usb#vid_04b4&pid_00f9#global",
+        device_name: "Cyt-FX4",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+      },
+      ptz: { protocol: "visca_ip_raw_udp" as const, host: "10.7.21.7", port: 1259 },
+      ndi_output: { enabled: false, stream_name: "StageLock - Cyt-FX4", include_color_adjustments: true },
+      framing: {
+        auto_track_enabled: true,
+        preset: "close_up" as const,
+        rule_of_thirds: "center" as const,
+        auto_focus_enabled: true,
+        focus_strategy: "one_push_af" as const,
+        deadzone_x: 0.08,
+        deadzone_y: 0.06,
+        deadzone_zoom: 0.12,
+        max_speed: 0.65,
+        tally_damping_enabled: true,
+      },
+      color: {
+        white_balance_temp: 0,
+        white_balance_tint: 0,
+        exposure: 0,
+        contrast: 1,
+        saturation: 1,
+        sharpness: 0,
+        brightness: 0,
+      },
+      vmix: {},
+      presets: [],
+    };
+
+    render(
+      <React.StrictMode>
+        <AddCameraModal initialCamera={usbViscaCam} onClose={vi.fn()} onSave={onSave} />
+      </React.StrictMode>
+    );
+
+    await waitFor(() => expect(screen.getByDisplayValue("10.7.21.7")).toBeInTheDocument());
+    expect(screen.getByDisplayValue("1259")).toBeInTheDocument();
+
+    // Update IP and port with whitespace / editing and switch to Sony UDP header mode
+    fireEvent.change(screen.getByDisplayValue("10.7.21.7"), { target: { value: " 10.7.21.9 " } });
+    fireEvent.change(screen.getByDisplayValue("1259"), { target: { value: "52381" } });
+    const selects = screen.getAllByRole("combobox");
+    fireEvent.change(selects[selects.length - 1], { target: { value: "visca_ip_sony" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
+    expect(onSave.mock.calls[0][0].ptz).toEqual({
+      protocol: "visca_ip_sony",
+      host: "10.7.21.9",
+      port: 52381,
+    });
   });
 });

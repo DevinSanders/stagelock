@@ -10,11 +10,12 @@ interface Props {
 
 export const PtzJoystick: React.FC<Props> = ({ presets, onMove, onStop, onPreset }) => {
   const padRef = useRef<HTMLDivElement>(null);
+  const lastMoveSentAtRef = useRef<number>(0);
   const [knob, setKnob] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [storeMode, setStoreMode] = useState(false);
 
-  const updateFromPointer = (clientX: number, clientY: number) => {
+  const updateFromPointer = (clientX: number, clientY: number, force = false) => {
     const el = padRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
@@ -29,6 +30,11 @@ export const PtzJoystick: React.FC<Props> = ({ presets, onMove, onStop, onPreset
       dy = (dy / dist) * maxR;
     }
     setKnob({ x: dx, y: dy });
+    const now = performance.now();
+    if (!force && now - lastMoveSentAtRef.current < 55) {
+      return;
+    }
+    lastMoveSentAtRef.current = now;
     const pan = Number((dx / maxR).toFixed(2));
     const tilt = Number((-dy / maxR).toFixed(2));
     onMove(pan, tilt, 0);
@@ -38,13 +44,13 @@ export const PtzJoystick: React.FC<Props> = ({ presets, onMove, onStop, onPreset
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragging(true);
-    updateFromPointer(e.clientX, e.clientY);
+    updateFromPointer(e.clientX, e.clientY, true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragging) return;
     e.preventDefault();
-    updateFromPointer(e.clientX, e.clientY);
+    updateFromPointer(e.clientX, e.clientY, false);
   };
 
   const handlePointerUp = () => {

@@ -57,6 +57,11 @@ impl CameraMediaHandle {
     pub async fn subscribe_h264(&self) -> Result<H264Subscription> {
         self.h264_hub.subscribe().await
     }
+
+    pub async fn update_config(&self, config: CameraConfig) {
+        self.shared.write().await.config = config;
+    }
+
     pub async fn update_color(&self, color: ColorAdjustments) {
         self.shared.write().await.config.color = color;
     }
@@ -309,7 +314,7 @@ impl MediaEngine {
             let _ = worker.stop_tx.send(true);
             worker.jpeg_task.abort();
             if let Some(task) = worker.task.take() {
-                let _ = tokio::time::timeout(Duration::from_millis(600), task).await;
+                let _ = tokio::time::timeout(Duration::from_millis(2500), task).await;
             }
         }
     }
@@ -575,13 +580,16 @@ fn run_camera_worker_loop(
             }
 
             if let Some(ref mut src) = gst_source {
-                if let Some(captured) = src.next_frame() {
+                if let Some(captured) = src.next_frame(&stop_rx) {
                     width = captured.width;
                     height = captured.height;
                     frame_buf = captured.bgra;
                     last_gst_error = None;
                     (None, src.decoder_label.clone(), src.hw_accelerated)
                 } else {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
                     let err_msg = src
                         .take_last_error()
                         .unwrap_or_else(|| "Stream ended or timed out".to_string());
@@ -808,6 +816,7 @@ mod tests {
         .expect("demo camera should emit JPEG and telemetry");
 
         // Exercise every CameraMediaHandle mutation
+        handle.update_config(CameraConfig::new_demo("Updated Config", "smpte")).await;
         handle
             .update_color(ColorAdjustments {
                 brightness: 0.1,
