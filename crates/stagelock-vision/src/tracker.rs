@@ -170,6 +170,14 @@ impl BotSortTracker {
         self.tracks.iter().find(|t| t.id == track_id).map(|t| t.bbox())
     }
 
+    pub fn locked_track_bbox(&self) -> Option<NormalizedRect> {
+        let tid = self.locked.as_ref()?.active_track_id?;
+        self.tracks
+            .iter()
+            .find(|t| t.id == tid && t.missed == 0)
+            .map(|t| t.bbox())
+    }
+
     pub fn clear_lock(&mut self) {
         self.locked = None;
     }
@@ -240,6 +248,19 @@ impl BotSortTracker {
         let mut matched_tracks = vec![false; self.tracks.len()];
         let mut matched_dets = vec![false; detections.len()];
 
+        // Precompute detection overlaps so crowded detections don't corrupt track embeddings
+        // and isolated zoom transitions can relax the strict appearance threshold slightly.
+        let det_overlapping: Vec<bool> = detections
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                detections
+                    .iter()
+                    .enumerate()
+                    .any(|(j, b)| i != j && rect_iou(&a.bbox, &b.bbox) > 0.15)
+            })
+            .collect();
+
         // 2. Stage 1: Fused IoU + Re-ID cosine similarity association
         let mut pairs: Vec<(f32, usize, usize)> = Vec::new();
         for (ti, t) in self.tracks.iter().enumerate() {
@@ -252,9 +273,13 @@ impl BotSortTracker {
                     _ => None,
                 };
 
-                // Hard anti-swap gate: never associate if appearance clearly disagrees
+                // Hard anti-swap gate: never associate if appearance clearly disagrees.
+                // During isolated zoom transitions (no overlapping bystanders and high IoU),
+                // allow a relaxed threshold so losing legs at the bottom edge won't drop lock.
                 if let Some(sim) = emb_sim {
-                    if sim < 0.58 {
+                    let isolated_high_iou = iou >= 0.55 && !det_overlapping[di];
+                    let min_sim = if isolated_high_iou { 0.42 } else { 0.58 };
+                    if sim < min_sim {
                         continue;
                     }
                     if iou < 0.08 && sim < 0.80 {
@@ -270,18 +295,6 @@ impl BotSortTracker {
             }
         }
         pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        // Precompute detection overlaps so crowded detections don't corrupt track embeddings
-        let det_overlapping: Vec<bool> = detections
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                detections
-                    .iter()
-                    .enumerate()
-                    .any(|(j, b)| i != j && rect_iou(&a.bbox, &b.bbox) > 0.15)
-            })
-            .collect();
 
         for (_, ti, di) in pairs {
             if matched_tracks[ti] || matched_dets[di] {
@@ -655,5 +668,25 @@ mod tests {
         let snap2 = tracker.step(Vec::new(), &[], 0.0, 0.0, false);
         assert!(snap2.subjects.is_empty());
         assert_eq!(snap2.tracking_state, TrackingState::Idle);
+    }
+
+    #[test]
+    fn isolated_high_iou_zoom_transition_preserves_lock_with_relaxed_similarity() {
+        let mut tracker = BotSortTracker::new();
+        let emb_a = make_emb(0, 0.0);
+        let mut emb_zoom_raw = vec![0.0_f32; 16];
+        emb_zoom_raw[0] = 0.50;
+        emb_zoom_raw[1] = 0.866; // cosine similarity with emb_a is ~0.50 (between 0.42 and 0.58)
+        let emb_zoom = AppearanceEmbedding::from_raw(emb_zoom_raw);
+
+        let s0 = tracker.step(vec![det(0.50, 0.50, emb_a)], &[None], 0.0, 0.0, true);
+        let tid = s0.subjects[0].track_id;
+        assert_eq!(tracker.lock_track(tid), Some(tid));
+        assert!(tracker.locked_track_bbox().is_some());
+
+        // Same isolated bounding box (IoU = 1.0) with appearance shifted by zooming in
+        let s1 = tracker.step(vec![det(0.50, 0.50, emb_zoom)], &[None], 0.0, 0.0, true);
+        assert_eq!(s1.subjects.len(), 1);
+        assert_eq!(s1.subjects[0].track_id, tid);
     }
 }

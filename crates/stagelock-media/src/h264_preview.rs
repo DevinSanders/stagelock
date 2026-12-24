@@ -8,6 +8,7 @@
 //! runtime bridge when compiled without GStreamer dev headers.
 
 use std::process::{Command, Stdio};
+#[cfg(feature = "gst-native")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;

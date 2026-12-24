@@ -351,4 +351,104 @@ mod tests {
         assert_eq!(last.ptz_velocity.tilt, 0.0);
         assert!(!last.should_send_ptz, "idle controller must stop flooding PTZ bus");
     }
+
+    #[test]
+    fn closed_loop_preset_transitions_zoom_accurately_even_when_legs_and_hips_clip() {
+        let mut cam = SimCamera::new();
+        cam.cam_zoom = 1.0;
+        let mut ctrl = CameraTrackingController::new(CameraCalibration::default());
+        let mut cfg = FramingConfig::default();
+        cfg.auto_track_enabled = true;
+        cfg.rule_of_thirds = RuleOfThirds::Center;
+
+        // Observe a standing speaker with physically accurate 16:9 proportions,
+        // clipping the bbox at [0..1] and dropping off-screen keypoints (y > 0.98 or y < 0.02).
+        let observe_realistic = |cam: &SimCamera| -> DetectedSubject {
+            let world_h = 0.76_f32;
+            let screen_x = 0.5 + (0.0 - cam.cam_pan) * cam.cam_zoom;
+            let screen_h = world_h * cam.cam_zoom;
+            let screen_eye_y = 0.25 - (0.0 - cam.cam_tilt) * cam.cam_zoom;
+            let sh_w = screen_h * 0.145;
+            let raw_top = screen_eye_y - screen_h * 0.12;
+            let raw_bot = raw_top + screen_h;
+            let raw_left = screen_x - sh_w * 0.65;
+            let raw_right = screen_x + sh_w * 0.65;
+
+            let y1 = raw_top.clamp(0.0, 1.0);
+            let y2 = raw_bot.clamp(0.0, 1.0);
+            let x1 = raw_left.clamp(0.0, 1.0);
+            let x2 = raw_right.clamp(0.0, 1.0);
+
+            let kp = |x: f32, y: f32| -> Keypoint2D {
+                let visible = (0.02..=0.98).contains(&y) && (0.02..=0.98).contains(&x);
+                Keypoint2D { x, y, score: if visible { 0.95 } else { 0.0 } }
+            };
+
+            let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+            kps[0] = kp(screen_x, screen_eye_y + screen_h * 0.02);
+            kps[1] = kp(screen_x - screen_h * 0.011, screen_eye_y);
+            kps[2] = kp(screen_x + screen_h * 0.011, screen_eye_y);
+            kps[5] = kp(screen_x - sh_w * 0.5, screen_eye_y + screen_h * 0.145);
+            kps[6] = kp(screen_x + sh_w * 0.5, screen_eye_y + screen_h * 0.145);
+            kps[11] = kp(screen_x - sh_w * 0.35, screen_eye_y + screen_h * 0.45);
+            kps[12] = kp(screen_x + sh_w * 0.35, screen_eye_y + screen_h * 0.45);
+            kps[15] = kp(screen_x - sh_w * 0.25, screen_eye_y + screen_h * 0.86);
+            kps[16] = kp(screen_x + sh_w * 0.25, screen_eye_y + screen_h * 0.86);
+
+            DetectedSubject {
+                track_id: 1,
+                bbox: NormalizedRect {
+                    x: x1,
+                    y: y1,
+                    width: (x2 - x1).max(0.05),
+                    height: (y2 - y1).max(0.05),
+                },
+                confidence: 0.96,
+                is_locked: true,
+                identity_similarity: Some(0.95),
+                keypoints: kps,
+                face_sharpness: Some(0.9),
+            }
+        };
+
+        let run_preset = |cam: &mut SimCamera,
+                          ctrl: &mut CameraTrackingController,
+                          cfg: &mut FramingConfig,
+                          preset: FramingPreset,
+                          frames: usize| {
+            cfg.preset = preset;
+            for _ in 0..frames {
+                let s = observe_realistic(cam);
+                let out = ctrl.tick(cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, 1.0 / 30.0);
+                // Allow wider simulated zoom range (0.6..4.0) to hit full Close-Up (3.2x)
+                cam.cmd_queue.push_back(out.ptz_velocity);
+                let active = cam.cmd_queue.pop_front().unwrap_or_default();
+                cam.cam_pan += active.pan * 0.45 / 30.0;
+                cam.cam_tilt += active.tilt * 0.35 / 30.0;
+                cam.cam_zoom = (cam.cam_zoom + active.zoom * 1.6 / 30.0).clamp(0.6, 4.0);
+            }
+            let final_s = observe_realistic(cam);
+            (cam.cam_zoom, final_s.keypoints[1].y)
+        };
+
+        let (z_full_1, _y_full_1) = run_preset(&mut cam, &mut ctrl, &mut cfg, FramingPreset::FullHeight, 150);
+        let (z_waist_1, y_waist_1) = run_preset(&mut cam, &mut ctrl, &mut cfg, FramingPreset::WaistUp, 180);
+        let (z_close, y_close) = run_preset(&mut cam, &mut ctrl, &mut cfg, FramingPreset::CloseUp, 220);
+        // Now verify zooming BACK OUT when legs & hips are clipped off-screen!
+        let (z_waist_2, _y_waist_2) = run_preset(&mut cam, &mut ctrl, &mut cfg, FramingPreset::WaistUp, 220);
+        let (z_full_2, y_full_2) = run_preset(&mut cam, &mut ctrl, &mut cfg, FramingPreset::FullHeight, 260);
+
+        assert!(
+            z_close > z_waist_1 * 1.35 && z_waist_1 > z_full_1 * 1.50,
+            "zoom-in sequence must scale monotonically: full={z_full_1:.2}, waist={z_waist_1:.2}, close={z_close:.2}"
+        );
+        assert!(
+            z_waist_2 < z_close * 0.78 && z_full_2 < z_waist_2 * 0.68,
+            "zoom-out sequence must recover from clipped legs/hips: close={z_close:.2}, waist={z_waist_2:.2}, full={z_full_2:.2}"
+        );
+        assert!((z_full_2 - 1.0).abs() < 0.22, "expected FullHeight return near 1.0x, got {z_full_2:.2}");
+        assert!((y_close - 0.333).abs() < 0.08, "close-up eyes should sit near upper third, got {y_close:.3}");
+        assert!((y_waist_1 - 0.26).abs() < 0.08, "waist-up eyes should sit near 0.26, got {y_waist_1:.3}");
+        assert!((y_full_2 - 0.17).abs() < 0.08, "full-height eyes should sit near 0.17, got {y_full_2:.3}");
+    }
 }

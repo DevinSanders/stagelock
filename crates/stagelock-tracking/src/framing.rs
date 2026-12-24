@@ -105,8 +105,8 @@ impl FramingSolver {
         // Image Y grows downward, whereas PTZ tilt + is UP:
         // If subject eye_y < target_y (higher in frame), camera must tilt UP (+)!
         let err_y = target_y - subj_y;
-        // Relative zoom error: + if subject is smaller than target scale (zoom in / tele)
-        let err_zoom = (target_scale - scale) / target_scale.max(0.05);
+        // Symmetric logarithmic zoom error: + zooms in (tele), - zooms out (wide)
+        let err_zoom = (target_scale / scale.max(0.05)).ln().clamp(-1.5, 1.5);
 
         let deadzone = NormalizedRect {
             x: (self.current_target_x - config.deadzone_x).clamp(0.0, 1.0),
@@ -141,21 +141,23 @@ impl Default for FramingSolver {
     }
 }
 
-/// Target eye-line vertical coordinate and target anatomical scale metric per broadcast shot preset.
+/// Target eye-line vertical coordinate and target virtual full-body height (`H_full`, in
+/// normalized frame heights) per broadcast shot preset using 16:9 human proportions.
 pub fn preset_targets(preset: FramingPreset) -> (f32, f32) {
     match preset {
-        // Close-Up (Head & Shoulders): eyes on upper third (33%), tight shoulder/head framing
-        FramingPreset::CloseUp => (0.333, 0.84),
-        // Waist-Up (Medium Broadcast): eyes around 28%, cuts cleanly just below waist/hips
-        FramingPreset::WaistUp => (0.28, 0.68),
-        // Full Height: natural headroom (eyes ~17%), full head-to-feet body ~76% height
+        // Close-Up (Head & Shoulders): eyes on upper third (33.3%), ~3.2x zoom vs Full Height
+        FramingPreset::CloseUp => (0.333, 2.45),
+        // Waist-Up (Medium Broadcast): eyes around 26%, ~2.0x zoom vs Full Height (hips near bottom)
+        FramingPreset::WaistUp => (0.26, 1.48),
+        // Full Height: natural headroom (eyes ~17%), full head-to-feet body ~76% of frame height
         FramingPreset::FullHeight => (0.17, 0.76),
     }
 }
 
-/// Extract `(eye_anchor_x, eye_anchor_y, shot_scale_metric, facing_direction)` from keypoints
-/// (immune to raised hands / holding microphones) with smooth bounding-box fallback.
-fn extract_anatomical_metrics(subject: &DetectedSubject, preset: FramingPreset) -> (f32, f32, f32, f32) {
+/// Extract `(eye_anchor_x, eye_anchor_y, estimated_full_body_height, facing_direction)` using
+/// unified anatomical landmark proportions so `FullHeight <-> WaistUp <-> CloseUp` transitions
+/// remain physically consistent even when legs or hips are clipped off the bottom of the frame.
+fn extract_anatomical_metrics(subject: &DetectedSubject, _preset: FramingPreset) -> (f32, f32, f32, f32) {
     let b = &subject.bbox;
     let kp = |idx: usize| -> Option<&Keypoint2D> {
         subject.keypoints.get(idx).filter(|k| k.score > 0.35)
@@ -176,8 +178,9 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, preset: FramingPreset) 
         (kp(3), kp(4), kp(5), kp(6), kp(7), kp(8))
     };
 
-    // Eye/head anchor position
-    let (anchor_x, anchor_y) = match (l_eye, r_eye, nose) {
+    // Preliminary eye/head anchor position (updated below for no-keypoint clipped close-ups)
+    let has_head_kp = (l_eye.is_some() && r_eye.is_some()) || nose.is_some();
+    let (anchor_x, raw_anchor_y) = match (l_eye, r_eye, nose) {
         (Some(le), Some(re), _) => ((le.x + re.x) * 0.5, (le.y + re.y) * 0.5),
         (_, _, Some(n)) => (n.x, n.y - b.height * 0.02),
         _ => (b.x + b.width * 0.5, b.y + b.height * 0.16),
@@ -193,44 +196,65 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, preset: FramingPreset) 
         _ => 0.0,
     };
 
-    // Preset-specific anatomical scale (avoids jumping when arms are raised)
-    let scale = match preset {
-        FramingPreset::CloseUp => {
-            // Shoulder width × 2.2 approximates close-up coverage cleanly
-            if let (Some(ls), Some(rs)) = (l_sh, r_sh) {
-                let sh_w = (ls.x - rs.x).abs();
-                let torso_h = match (l_hip, r_hip) {
-                    (Some(lh), Some(rh)) => (((lh.y + rh.y) * 0.5) - ((ls.y + rs.y) * 0.5)).abs(),
-                    _ => sh_w * 1.4,
-                };
-                (sh_w * 2.2).max(torso_h * 1.9)
-            } else {
-                // Width-aware bbox fallback: zooms in until subject fills ~48% frame width
-                (b.width * 1.75).max(b.height * 0.48)
-            }
-        }
-        FramingPreset::WaistUp => {
-            // Eye-to-hip span is rock-solid even when speaker gestures with hands
-            if let (Some(lh), Some(rh)) = (l_hip, r_hip) {
-                let hip_y = (lh.y + rh.y) * 0.5;
-                ((hip_y - anchor_y).abs() * 1.15).max(b.height * 0.55)
-            } else {
-                // Medium bbox fallback: strictly wider than Close-Up and tighter than Full Height (~34% width)
-                (b.width * 2.00).max(b.height * 0.62)
-            }
-        }
-        FramingPreset::FullHeight => {
-            // Eye-to-ankle span + headroom margin
-            if let (Some(la), Some(ra)) = (l_ank, r_ank) {
-                let ank_y = la.y.max(ra.y);
-                ((ank_y - anchor_y).abs() * 1.12).max(b.height * 0.85)
-            } else {
-                b.height
-            }
-        }
+    let bottom_clipped = (b.y + b.height) >= 0.94;
+    let visible_ank_y = match (l_ank, r_ank) {
+        (Some(la), Some(ra)) => Some(la.y.max(ra.y)).filter(|&y| y < 0.95),
+        (Some(la), None) => Some(la.y).filter(|&y| y < 0.95),
+        (None, Some(ra)) => Some(ra.y).filter(|&y| y < 0.95),
+        (None, None) => None,
+    };
+    let visible_hip_y = match (l_hip, r_hip) {
+        (Some(lh), Some(rh)) => Some((lh.y + rh.y) * 0.5).filter(|&y| y < 0.95),
+        (Some(lh), None) => Some(lh.y).filter(|&y| y < 0.95),
+        (None, Some(rh)) => Some(rh.y).filter(|&y| y < 0.95),
+        (None, None) => None,
+    };
+    let sh_metrics = match (l_sh, r_sh) {
+        (Some(ls), Some(rs)) => Some(((ls.x - rs.x).abs(), (ls.y + rs.y) * 0.5)),
+        _ => None,
     };
 
-    (anchor_x, anchor_y, scale.clamp(0.05, 2.0), facing_hint)
+    // Unified estimated full-body height `H_full` (normalized frame heights)
+    let est_full_h = if let Some(ank_y) = visible_ank_y.filter(|_| !bottom_clipped) {
+        // 1. Full body visible: eye-to-ankle spans ~86% of total standing height
+        let h_ank = (ank_y - raw_anchor_y).abs() / 0.86;
+        h_ank.max(b.height * 0.92)
+    } else if let Some(hip_y) = visible_hip_y {
+        // 2. Hips visible (Waist-Up or legs clipped): eye-to-hip spans ~45% of standing height
+        let h_hip = (hip_y - raw_anchor_y).abs() / 0.45;
+        if let Some((sh_w, _)) = sh_metrics {
+            let h_sh = sh_w / 0.145;
+            (0.70 * h_hip + 0.30 * h_sh).max(h_hip * 0.90)
+        } else {
+            h_hip
+        }
+    } else if let Some((sh_w, sh_y)) = sh_metrics {
+        // 3. Shoulders visible, hips off-screen (Close-Up / tight chest shot)
+        let h_sh_w = sh_w / 0.145;
+        let h_eye_sh = (sh_y - raw_anchor_y).abs() / 0.145;
+        (0.65 * h_sh_w + 0.35 * h_eye_sh).max(h_eye_sh * 0.85)
+    } else if let (Some(le), Some(re)) = (l_eye, r_eye) {
+        // 4. Extreme close-up: only eyes visible (16:9 IPD ≈ 0.022 * H_full)
+        let eye_w = (le.x - re.x).abs();
+        (eye_w / 0.022).max(b.width * 4.4)
+    } else if bottom_clipped {
+        // 5a. No keypoints, bottom clipped: infer full-body height from 16:9 width
+        (b.width * 4.4).max(b.height)
+    } else {
+        // 5b. No keypoints, unclipped body bbox
+        b.height.max(b.width * 3.2)
+    };
+
+    let est_full_h = est_full_h.clamp(0.12, 4.5);
+
+    // Keep vertical eye anchor inside the head even for bottom-clipped no-keypoint close-ups
+    let anchor_y = if has_head_kp {
+        raw_anchor_y
+    } else {
+        b.y + (0.12 * est_full_h).min(b.height * 0.35)
+    };
+
+    (anchor_x, anchor_y, est_full_h, facing_hint)
 }
 
 #[cfg(test)]
@@ -382,8 +406,55 @@ mod tests {
             z_close > z_waist && z_waist > z_full,
             "expected monotonic zoom error CloseUp ({z_close:.3}) > WaistUp ({z_waist:.3}) > FullHeight ({z_full:.3})"
         );
-        assert!(z_close > 0.40);
-        assert!(z_waist > 0.20);
+        assert!(z_close > 1.0);
+        assert!(z_waist > 0.5);
         assert!(z_full.abs() < 0.10);
+
+        // Bottom-clipped close-up WITHOUT keypoints must still zoom OUT for WaistUp & FullHeight
+        let clipped_cu = DetectedSubject {
+            track_id: 3,
+            bbox: NormalizedRect { x: 0.22, y: 0.05, width: 0.56, height: 0.95 },
+            confidence: 0.9,
+            is_locked: true,
+            identity_similarity: Some(0.9),
+            keypoints: Vec::new(),
+            face_sharpness: None,
+        };
+        cfg.preset = FramingPreset::CloseUp;
+        let cu_err = solver.compute(&clipped_cu, &cfg, 0.0, 0.033);
+        assert!(cu_err.err_zoom.abs() < 0.10, "already framed close-up should settle");
+        assert!(cu_err.subject_y > 0.25, "clipped close-up eye anchor should keep head inside frame");
+        cfg.preset = FramingPreset::WaistUp;
+        assert!(solver.compute(&clipped_cu, &cfg, 0.0, 0.033).err_zoom < -0.40);
+        cfg.preset = FramingPreset::FullHeight;
+        assert!(solver.compute(&clipped_cu, &cfg, 0.0, 0.033).err_zoom < -1.00);
+
+        // Extreme close-up with eyes only (16:9 IPD ≈ 0.022 * H_full)
+        let mut eyes_only = clipped_cu.clone();
+        eyes_only.keypoints = vec![
+            Keypoint2D { x: 0.0, y: 0.0, score: 0.1 },
+            Keypoint2D { x: 0.473, y: 0.33, score: 0.95 },
+            Keypoint2D { x: 0.527, y: 0.33, score: 0.95 },
+        ];
+        cfg.preset = FramingPreset::CloseUp;
+        let eo = solver.compute(&eyes_only, &cfg, 0.0, 0.033);
+        assert!((eo.subject_scale - 2.45).abs() < 0.15, "got {}", eo.subject_scale);
+
+        // Hip-only (waist-up with legs clipped & no shoulders) and single-sided ankle/hip fallbacks
+        let mut hip_only = clipped_cu.clone();
+        hip_only.keypoints = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.1 }; 17];
+        hip_only.keypoints[0] = Keypoint2D { x: 0.50, y: 0.26, score: 0.95 };
+        hip_only.keypoints[11] = Keypoint2D { x: 0.43, y: 0.90, score: 0.92 };
+        let ho = solver.compute(&hip_only, &cfg, 0.0, 0.033);
+        assert!(ho.subject_scale > 1.2 && ho.subject_scale < 1.8, "got {}", ho.subject_scale);
+
+        let mut single_ank = standing.clone();
+        single_ank.keypoints = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.1 }; 17];
+        single_ank.keypoints[1] = Keypoint2D { x: 0.48, y: 0.17, score: 0.95 };
+        single_ank.keypoints[2] = Keypoint2D { x: 0.52, y: 0.17, score: 0.95 };
+        single_ank.keypoints[16] = Keypoint2D { x: 0.51, y: 0.79, score: 0.90 };
+        cfg.preset = FramingPreset::FullHeight;
+        let sa = solver.compute(&single_ank, &cfg, 0.0, 0.033);
+        assert!((sa.subject_scale - 0.72).abs() < 0.10, "got {}", sa.subject_scale);
     }
 }

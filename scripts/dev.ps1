@@ -24,12 +24,22 @@ try {
     }
 
     # Enable zero-pipe in-process gstreamer-rs automatically when GStreamer MSVC dev headers are installed
+    # and GPU DirectML ONNX Runtime automatically when permissive ONNX weights exist in ./models.
     $gstPkgConfig = "C:\Program Files\gstreamer\1.0\msvc_x86_64\lib\pkgconfig"
-    $tauriExtraArgs = @()
+    $cargoFeatures = @()
     if (Test-Path (Join-Path $gstPkgConfig "gstreamer-1.0.pc")) {
         $env:PKG_CONFIG_PATH = $gstPkgConfig
-        $tauriExtraArgs = @("--features", "gst-native")
+        $cargoFeatures += "gst-native"
         Write-Host "GStreamer MSVC SDK detected: enabling in-process gst-native low-latency pipeline." -ForegroundColor Cyan
+    }
+    $modelsDir = Join-Path $repoRoot "models"
+    if ((Test-Path (Join-Path $modelsDir "rtmdet-s.onnx")) -or (Test-Path (Join-Path $modelsDir "rtmdet_s.onnx"))) {
+        $cargoFeatures += "onnx-directml"
+        Write-Host "ONNX vision models detected in ./models: enabling GPU onnx-directml neural tracking." -ForegroundColor Cyan
+    }
+    $tauriExtraArgs = @()
+    if ($cargoFeatures.Count -gt 0) {
+        $tauriExtraArgs = @("--features", ($cargoFeatures -join ","))
     }
 
     Write-Host "Building Remote Web / PWA assets (served on LAN :8765)..." -ForegroundColor Cyan

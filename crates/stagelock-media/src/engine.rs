@@ -115,14 +115,25 @@ impl CameraMediaHandle {
     pub async fn select_subject_at(&self, norm_x: f32, norm_y: f32) -> Option<u64> {
         let _ = self.vision_cmd_tx.send(VisionCommand::LockAtPoint(norm_x, norm_y));
         let telemetry = self.telemetry_rx.borrow().clone();
+        // Match BotSortTracker::lock_at_point: pick closest center (with smallest-area tie-breaker)
         let chosen = telemetry
             .subjects
             .iter()
-            .find(|s| {
+            .filter(|s| {
                 norm_x >= s.bbox.x
                     && norm_x <= s.bbox.x + s.bbox.width
                     && norm_y >= s.bbox.y
                     && norm_y <= s.bbox.y + s.bbox.height
+            })
+            .min_by(|a, b| {
+                let acx = a.bbox.x + a.bbox.width * 0.5;
+                let acy = a.bbox.y + a.bbox.height * 0.5;
+                let bcx = b.bbox.x + b.bbox.width * 0.5;
+                let bcy = b.bbox.y + b.bbox.height * 0.5;
+                let da = (acx - norm_x).hypot(acy - norm_y);
+                let db = (bcx - norm_x).hypot(bcy - norm_y);
+                da.total_cmp(&db)
+                    .then_with(|| (a.bbox.width * a.bbox.height).total_cmp(&(b.bbox.width * b.bbox.height)))
             })
             .map(|s| s.track_id);
         self.shared.write().await.locked_track_id = chosen;

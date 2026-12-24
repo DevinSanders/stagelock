@@ -140,10 +140,59 @@ impl CameraVisionPipeline {
 
         // Enrich each detection with Pose (if neural model loaded), Re-ID embedding (OSNet or Spatial HSV),
         // and Face-ROI Tenengrad focus sharpness!
+        // Under neural detection with crowded scenes (>4 people), run pose every frame on the
+        // locked subject (nearest detection to last locked bbox) plus up to 4 largest/highest-conf
+        // detections so live 30fps preview stays responsive.
+        let pose_budget: Vec<bool> = if self.engine.has_neural_detector()
+            && self.engine.has_pose_model()
+            && dets.len() > 4
+        {
+            let mut flags = vec![false; dets.len()];
+            let mut locked_idx: Option<usize> = None;
+            if let Some(lb) = self.tracker.locked_track_bbox() {
+                let lcx = lb.x + lb.width * 0.5;
+                let lcy = lb.y + lb.height * 0.5;
+                locked_idx = dets
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        let da = (a.bbox.x + a.bbox.width * 0.5 - lcx)
+                            .hypot(a.bbox.y + a.bbox.height * 0.5 - lcy);
+                        let db = (b.bbox.x + b.bbox.width * 0.5 - lcx)
+                            .hypot(b.bbox.y + b.bbox.height * 0.5 - lcy);
+                        da.total_cmp(&db)
+                    })
+                    .map(|(i, _)| i);
+            }
+            let mut remaining = 4usize;
+            if let Some(idx) = locked_idx {
+                flags[idx] = true;
+                remaining = remaining.saturating_sub(1);
+            }
+            let mut order: Vec<usize> = (0..dets.len()).collect();
+            order.sort_by(|&a, &b| {
+                let sa = dets[a].bbox.width * dets[a].bbox.height * dets[a].confidence;
+                let sb = dets[b].bbox.width * dets[b].bbox.height * dets[b].confidence;
+                sb.total_cmp(&sa)
+            });
+            for idx in order {
+                if remaining == 0 {
+                    break;
+                }
+                if !flags[idx] {
+                    flags[idx] = true;
+                    remaining -= 1;
+                }
+            }
+            flags
+        } else {
+            vec![true; dets.len()]
+        };
+
         let mut sharpness_vals = Vec::with_capacity(dets.len());
 
-        for det in &mut dets {
-            if det.keypoints.is_empty() {
+        for (idx, det) in dets.iter_mut().enumerate() {
+            if det.keypoints.is_empty() && pose_budget[idx] {
                 det.keypoints = self.engine.estimate_pose(bgra, width, height, &det.bbox);
             }
 

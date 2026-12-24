@@ -19,4 +19,4 @@ serde_json.workspace = true
 tracing.workspace = true
 stagelock-core = { path = "../stagelock-core" }
 
-ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries"] }
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-31"] }
