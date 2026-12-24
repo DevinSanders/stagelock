@@ -239,11 +239,12 @@ impl MediaEngine {
             stop_rx.clone(),
         );
 
-        // Decoupled async JPEG preview encoder worker: reads always-latest BGRA frame without
-        // ever stalling the capture, AI vision, or PTZ control loop.
+        // Decoupled async JPEG preview encoder worker: reads always-latest BGRA frame,
+        // downscales >960px frames (4x faster at 1080p), and paces encoding based on active MJPEG viewers.
         let mut jpeg_raw_rx = raw_frame_rx.clone();
         let mut jpeg_stop_rx = stop_rx.clone();
         let jpeg_task = tokio::spawn(async move {
+            let mut last_encoded_at = Instant::now() - Duration::from_secs(2);
             loop {
                 tokio::select! {
                     _ = jpeg_stop_rx.changed() => {
@@ -255,11 +256,21 @@ impl MediaEngine {
                         if res.is_err() {
                             break;
                         }
+                        let active_viewers = preview_tx.receiver_count();
+                        let min_interval = if active_viewers <= 1 {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(40)
+                        };
+                        if last_encoded_at.elapsed() < min_interval {
+                            continue;
+                        }
                         let Some(frame) = jpeg_raw_rx.borrow().clone() else {
                             continue;
                         };
+                        last_encoded_at = Instant::now();
                         let encoded = tokio::task::spawn_blocking(move || {
-                            encode_bgra_to_jpeg(frame.width, frame.height, &frame.bgra, 78)
+                            encode_bgra_to_jpeg(frame.width, frame.height, &frame.bgra, 72)
                         })
                         .await
                         .ok()
@@ -396,11 +407,45 @@ pub fn compute_target_anchor(preset: FramingPreset, thirds: RuleOfThirds) -> (f3
     (x, y)
 }
 
+fn downscale_bgra_for_mjpeg(width: u32, height: u32, bgra: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
+    if width <= max_width || width == 0 || height == 0 {
+        return (width, height, bgra.to_vec());
+    }
+    let scale = max_width as f32 / width as f32;
+    let dw = max_width.max(1);
+    let dh = ((height as f32 * scale).round() as u32).max(1);
+    let sw = width as usize;
+    let sh = height as usize;
+    let mut out = vec![0_u8; (dw as usize) * (dh as usize) * 4];
+    for dy in 0..(dh as usize) {
+        let sy = ((dy * sh) / dh as usize).min(sh - 1);
+        for dx in 0..(dw as usize) {
+            let sx = ((dx * sw) / dw as usize).min(sw - 1);
+            let si = (sy * sw + sx) * 4;
+            let di = (dy * dw as usize + dx) * 4;
+            out[di..di + 4].copy_from_slice(&bgra[si..si + 4]);
+        }
+    }
+    (dw, dh, out)
+}
+
 fn encode_bgra_to_jpeg(width: u32, height: u32, bgra: &[u8], quality: u8) -> Option<Bytes> {
-    let mut out = Vec::with_capacity((width * height / 6) as usize);
+    let (ew, eh, owned);
+    let src: &[u8] = if width > 960 {
+        let (dw, dh, buf) = downscale_bgra_for_mjpeg(width, height, bgra, 960);
+        ew = dw;
+        eh = dh;
+        owned = buf;
+        &owned
+    } else {
+        ew = width;
+        eh = height;
+        bgra
+    };
+    let mut out = Vec::with_capacity((ew * eh / 6) as usize);
     let encoder = Encoder::new(&mut out, quality);
     encoder
-        .encode(bgra, width as u16, height as u16, ColorType::Bgra)
+        .encode(src, ew as u16, eh as u16, ColorType::Bgra)
         .ok()?;
     Some(Bytes::from(out))
 }
@@ -488,6 +533,8 @@ fn run_camera_worker_loop(
     let mut active_ndi_sender: Option<(String, NdiSender)> = None;
     let mut frame_buf = vec![0u8; (width * height * 4) as usize];
     let frame_period = Duration::from_millis((1000 / fps.max(1)) as u64);
+    let stream_start = Instant::now();
+    let mut last_ts_us: u64 = 0;
     let mut tick: u64 = 0;
 
     while !*stop_rx.borrow() {
@@ -738,13 +785,20 @@ fn run_camera_worker_loop(
         }
 
         // Hand off latest graded BGRA frame non-blockingly to decoupled JPEG & GPU H.264 preview encoders
-        let timestamp_us = (tick.saturating_mul(1_000_000)) / (fps.max(1) as u64);
+        let timestamp_us = (stream_start.elapsed().as_micros() as u64).max(last_ts_us + 1);
+        last_ts_us = timestamp_us;
+        let handoff_buf = if use_gst || ndi_receiver.is_some() {
+            // Zero-copy handoff for live frames (next capture allocates/replaces frame_buf)
+            Arc::new(std::mem::take(&mut frame_buf))
+        } else {
+            Arc::new(frame_buf.clone())
+        };
         let _ = raw_frame_tx.send(Some(RawBgraFrame {
             width,
             height,
             fps,
             timestamp_us,
-            bgra: Arc::new(frame_buf.clone()),
+            bgra: handoff_buf,
         }));
 
         tick = tick.wrapping_add(1);
@@ -760,6 +814,18 @@ fn run_camera_worker_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_bgra_for_mjpeg_passthrough_and_1080p_half() {
+        let small = vec![128_u8; 640 * 360 * 4];
+        let (pw, ph, pbuf) = downscale_bgra_for_mjpeg(640, 360, &small, 960);
+        assert_eq!((pw, ph, pbuf.len()), (640, 360, small.len()));
+
+        let hd = vec![200_u8; 1920 * 1080 * 4];
+        let (dw, dh, dbuf) = downscale_bgra_for_mjpeg(1920, 1080, &hd, 960);
+        assert_eq!((dw, dh), (960, 540));
+        assert_eq!(dbuf.len(), 960 * 540 * 4);
+    }
 
     #[test]
     fn compute_target_anchor_covers_all_presets_and_thirds() {

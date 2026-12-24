@@ -191,13 +191,14 @@ describe("WebCodecsVideo (GPU H.264 happy path & automatic MJPEG failure fallbac
     expect(img.src).toContain("-1");
   });
 
-  it("checks VideoDecoder.isConfigSupported (hw -> sw -> fallback) and reconnects closed WS after first frame", async () => {
+  it("buffers IDR keyframe arriving while isConfigSupported is in flight and avoids duplicate checks", async () => {
     vi.useFakeTimers();
     const isConfigSupported = vi
       .fn()
       .mockResolvedValueOnce({ supported: false })
       .mockResolvedValueOnce({ supported: true });
     let outputCb: ((f: { displayWidth: number; displayHeight: number; close: () => void }) => void) | null = null;
+    const decodeSpy = vi.fn();
     class SupportedDecoder {
       static isConfigSupported = isConfigSupported;
       state = "configured";
@@ -206,7 +207,8 @@ describe("WebCodecsVideo (GPU H.264 happy path & automatic MJPEG failure fallbac
         outputCb = init.output;
       }
       configure() {}
-      decode() {
+      decode(chunk: unknown) {
+        decodeSpy(chunk);
         outputCb?.({ displayWidth: 640, displayHeight: 360, close: vi.fn() });
       }
       close() {}
@@ -215,14 +217,17 @@ describe("WebCodecsVideo (GPU H.264 happy path & automatic MJPEG failure fallbac
 
     render(<WebCodecsVideo cameraId="c6" cameraName="C6" streamKey="usb-1" />);
     await act(async () => {
+      // Send config AND immediate IDR keyframe + delta BEFORE isConfigSupported resolves
       MockWebSocket.instances[0].onmessage?.({
         data: JSON.stringify({ type: "config", codec: "avc1.42c01f", width: 640, height: 360 }),
       });
-      await Promise.resolve();
-      await Promise.resolve();
       MockWebSocket.instances[0].onmessage?.({ data: makeSlh2Packet(true, 640, 360, 1000) });
+      MockWebSocket.instances[0].onmessage?.({ data: makeSlh2Packet(false, 640, 360, 34333) });
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(isConfigSupported).toHaveBeenCalledTimes(2);
+    expect(decodeSpy).toHaveBeenCalledTimes(2);
 
     // Closing socket AFTER frame 1 schedules clean reconnect
     act(() => {

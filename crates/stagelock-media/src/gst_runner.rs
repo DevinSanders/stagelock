@@ -333,7 +333,7 @@ pub fn build_bgra_capture_pipeline(
     };
 
     let full_spec = format!(
-        "{src_spec} ! videoconvert ! videoscale ! videorate ! video/x-raw,format=BGRA,width={out_width},height={out_height},framerate={out_fps}/1"
+        "{src_spec} ! videorate ! videoconvert n-threads=0 ! videoscale ! video/x-raw,format=BGRA,width={out_width},height={out_height},framerate={out_fps}/1"
     );
     Ok((full_spec, label, is_hw))
 }
@@ -367,7 +367,7 @@ fn launch_usb_native_windows(
 ) -> Result<(gstreamer::Pipeline, gstreamer_app::AppSink)> {
     use gstreamer::prelude::*;
     let spec = format!(
-        "mfvideosrc name=sl_usb_src ! queue leaky=downstream max-size-buffers=2 ! decodebin ! videoconvert ! videoscale ! videorate ! video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 ! appsink name=sl_sink drop=true max-buffers=1 sync=false"
+        "mfvideosrc name=sl_usb_src ! queue leaky=downstream max-size-buffers=2 ! decodebin ! videorate ! videoconvert n-threads=0 ! videoscale ! video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1 ! appsink name=sl_sink drop=true max-buffers=1 sync=false"
     );
     info!(pipeline = %spec, prop = ?prop_name, "Starting native Windows USB mfvideosrc pipeline");
     let element = gstreamer::parse::launch(&spec)

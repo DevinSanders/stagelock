@@ -8,6 +8,7 @@
 //! runtime bridge when compiled without GStreamer dev headers.
 
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -75,7 +76,7 @@ pub fn select_zero_latency_h264_encoders(
         HardwareAccelBackend::NvidiaNvcodec => {
             candidates.push((
                 "nvh264enc",
-                "nvh264enc zerolatency=true bframes=0 repeat-sequence-header=true gop-size=30 bitrate=3500 rc-mode=cbr",
+                "nvh264enc zerolatency=true bframes=0 repeat-sequence-header=true gop-size=30 bitrate=5000 rc-mode=cbr",
                 true,
             ));
         }
@@ -114,7 +115,7 @@ pub fn select_zero_latency_h264_encoders(
     candidates.extend_from_slice(&[
         (
             "nvh264enc",
-            "nvh264enc zerolatency=true bframes=0 repeat-sequence-header=true gop-size=30 bitrate=3500 rc-mode=cbr",
+            "nvh264enc zerolatency=true bframes=0 repeat-sequence-header=true gop-size=30 bitrate=5000 rc-mode=cbr",
             true,
         ),
         (
@@ -511,7 +512,7 @@ fn run_h264_gst_native(
     let pipeline_desc = format!(
         "appsrc name=sl_src is-live=true do-timestamp=true format=time block=false \
          caps=\"video/x-raw,format=BGRA,width={width},height={height},framerate={fps}/1\" \
-         ! videoconvert ! video/x-raw,format=NV12 ! {} \
+         ! videoconvert n-threads=0 ! video/x-raw,format=NV12 ! {} \
          ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
          ! appsink name=sl_h264_sink drop=true max-buffers=2 sync=false",
         spec.pipeline_fragment
@@ -534,7 +535,49 @@ fn run_h264_gst_native(
 
     pipeline.set_state(gstreamer::State::Playing)?;
 
-    let mut codec_str = "avc1.42e01f".to_string();
+    let done = Arc::new(AtomicBool::new(false));
+    let pull_done = done.clone();
+    let pull_stop = stop_rx.clone();
+    let pull_tx = tx.clone();
+    let pull_kf = last_keyframe.clone();
+    let pull_sink = appsink.clone();
+    let pull_encoder_name = spec.element_name.to_string();
+    let start = std::time::Instant::now();
+
+    // Dedicated pull thread avoids stalling the appsrc push loop on try_pull_sample timeouts
+    let pull_thread = std::thread::spawn(move || {
+        let mut codec_str = "avc1.42e01f".to_string();
+        while !pull_done.load(Ordering::Relaxed)
+            && !*pull_stop.borrow()
+            && pull_tx.receiver_count() > 0
+        {
+            if let Some(sample) = pull_sink.try_pull_sample(gstreamer::ClockTime::from_mseconds(50))
+            {
+                if let Some(buf) = sample.buffer() {
+                    if let Ok(map) = buf.map_readable() {
+                        let bytes = Bytes::copy_from_slice(map.as_slice());
+                        if let Some(parsed_codec) = extract_avc_codec_string(&bytes) {
+                            codec_str = parsed_codec;
+                        }
+                        let is_keyframe = is_h264_keyframe(&bytes);
+                        let au = H264AccessUnit {
+                            codec: codec_str.clone(),
+                            encoder_name: pull_encoder_name.clone(),
+                            width,
+                            height,
+                            timestamp_us: start.elapsed().as_micros() as u64,
+                            is_keyframe,
+                            data: bytes,
+                        };
+                        if is_keyframe {
+                            *pull_kf.blocking_write() = Some(au.clone());
+                        }
+                        let _ = pull_tx.send(au);
+                    }
+                }
+            }
+        }
+    });
 
     let push_frame = |frame: &RawBgraFrame| -> Result<()> {
         let mut gst_buf = gstreamer::Buffer::with_size(frame.bgra.len())?;
@@ -566,48 +609,27 @@ fn run_h264_gst_native(
             }
         }
 
-        if let Some(frame) = raw_rx.borrow().clone() {
-            if frame.width != width || frame.height != height {
-                break;
-            }
-            if frame.timestamp_us != last_ts_pushed {
-                last_ts_pushed = frame.timestamp_us;
-                if push_frame(&frame).is_err() {
+        if raw_rx.has_changed().unwrap_or(false) {
+            if let Some(frame) = raw_rx.borrow_and_update().clone() {
+                if frame.width != width || frame.height != height {
                     break;
                 }
-            }
-        }
-
-        // Drain any ready encoded Access Units without blocking the push loop
-        while let Some(sample) = appsink.try_pull_sample(gstreamer::ClockTime::from_mseconds(8)) {
-            if let Some(buf) = sample.buffer() {
-                if let Ok(map) = buf.map_readable() {
-                    let bytes = Bytes::copy_from_slice(map.as_slice());
-                    if let Some(parsed_codec) = extract_avc_codec_string(&bytes) {
-                        codec_str = parsed_codec;
+                if frame.timestamp_us != last_ts_pushed {
+                    last_ts_pushed = frame.timestamp_us;
+                    if push_frame(&frame).is_err() {
+                        break;
                     }
-                    let is_keyframe = is_h264_keyframe(&bytes);
-                    let au = H264AccessUnit {
-                        codec: codec_str.clone(),
-                        encoder_name: spec.element_name.to_string(),
-                        width,
-                        height,
-                        timestamp_us: last_ts_pushed,
-                        is_keyframe,
-                        data: bytes,
-                    };
-                    if is_keyframe {
-                        *last_keyframe.blocking_write() = Some(au.clone());
-                    }
-                    let _ = tx.send(au);
                 }
             }
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
 
+    done.store(true, Ordering::Relaxed);
     let _ = appsrc.end_of_stream();
     let _ = pipeline.set_state(gstreamer::State::Null);
+    let _ = pull_thread.join();
     if let Some(err_msg) = bus_error {
         return Err(anyhow!(err_msg));
     }
@@ -634,7 +656,7 @@ fn run_h264_cli_bridge(
 
     let full_spec = format!(
         "fdsrc fd=0 ! rawvideoparse format=bgra width={width} height={height} framerate={fps}/1 \
-         ! videoconvert ! video/x-raw,format=NV12 ! {} \
+         ! videoconvert n-threads=0 ! video/x-raw,format=NV12 ! {} \
          ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au \
          ! fdsink fd=1",
         spec.pipeline_fragment

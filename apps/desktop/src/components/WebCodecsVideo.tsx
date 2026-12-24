@@ -35,16 +35,18 @@ export const WebCodecsVideo: React.FC<Props> = ({
     }
 
     setUseMjpeg(false);
-    let disposed = false;
+    const disposed = { current: false };
     let decoder: VideoDecoder | null = null;
     let configuredCodec: string | null = null;
+    let configuringCodec: string | null = null;
     let sawKeyframe = false;
     let gotAnyFrame = false;
     let encoderName = "";
     let reconnectTimer: number | null = null;
+    let pendingChunks: Array<{ isKey: boolean; timestampUs: number; payload: Uint8Array }> = [];
 
     const fallback = () => {
-      if (disposed) return;
+      if (disposed.current) return;
       setUseMjpeg(true);
       onTransportChange?.("mjpeg");
     };
@@ -57,13 +59,36 @@ export const WebCodecsVideo: React.FC<Props> = ({
     const ws = new WebSocket(videoH264WsUrl(cameraId));
     ws.binaryType = "arraybuffer";
 
+    const decodeChunk = (isKey: boolean, timestampUs: number, payload: Uint8Array) => {
+      if (!decoder || decoder.state !== "configured") return;
+      if (!sawKeyframe) {
+        if (!isKey) return;
+        sawKeyframe = true;
+      }
+      // Drop stale queued frames if GPU decoder briefly lags so latency stays minimal
+      if (decoder.decodeQueueSize > 3 && !isKey) {
+        return;
+      }
+      try {
+        decoder.decode(
+          new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: timestampUs,
+            data: payload,
+          })
+        );
+      } catch {
+        fallback();
+      }
+    };
+
     const configureDecoderSync = (
       codec: string,
       width: number,
       height: number,
       hwAccel: HardwareAcceleration = "prefer-hardware"
     ) => {
-      if (disposed) return;
+      if (disposed.current) return;
       if (decoder) {
         try {
           decoder.close();
@@ -73,6 +98,7 @@ export const WebCodecsVideo: React.FC<Props> = ({
       }
       sawKeyframe = false;
       configuredCodec = codec;
+      configuringCodec = null;
       decoder = new VideoDecoder({
         output: (frame) => {
           const canvas = canvasRef.current;
@@ -103,13 +129,24 @@ export const WebCodecsVideo: React.FC<Props> = ({
         optimizeForLatency: true,
         hardwareAcceleration: hwAccel,
       });
+
+      // Immediately drain any IDR keyframe / deltas buffered while isConfigSupported resolved
+      const queued = pendingChunks;
+      pendingChunks = [];
+      for (const item of queued) {
+        decodeChunk(item.isKey, item.timestampUs, item.payload);
+      }
     };
 
     const ensureDecoder = (codec: string, width: number, height: number) => {
       if (configuredCodec === codec && decoder && decoder.state === "configured") {
         return;
       }
+      if (configuringCodec === codec) {
+        return;
+      }
       if (typeof VideoDecoder.isConfigSupported === "function") {
+        configuringCodec = codec;
         void (async () => {
           try {
             const hwCheck = await VideoDecoder.isConfigSupported({
@@ -119,7 +156,7 @@ export const WebCodecsVideo: React.FC<Props> = ({
               optimizeForLatency: true,
               hardwareAcceleration: "prefer-hardware",
             });
-            if (disposed) return;
+            if (disposed.current) return;
             if (hwCheck.supported) {
               configureDecoderSync(codec, width, height, "prefer-hardware");
               return;
@@ -131,14 +168,15 @@ export const WebCodecsVideo: React.FC<Props> = ({
               optimizeForLatency: true,
               hardwareAcceleration: "no-preference",
             });
-            if (disposed) return;
+            if (disposed.current) return;
             if (swCheck.supported) {
               configureDecoderSync(codec, width, height, "no-preference");
               return;
             }
+            configuringCodec = null;
             fallback();
           } catch {
-            if (!disposed) configureDecoderSync(codec, width, height, "prefer-hardware");
+            if (!disposed.current) configureDecoderSync(codec, width, height, "prefer-hardware");
           }
         })();
         return;
@@ -147,7 +185,7 @@ export const WebCodecsVideo: React.FC<Props> = ({
     };
 
     ws.onmessage = (evt) => {
-      if (disposed) return;
+      if (disposed.current) return;
       if (typeof evt.data === "string") {
         try {
           const msg = JSON.parse(evt.data) as {
@@ -188,50 +226,42 @@ export const WebCodecsVideo: React.FC<Props> = ({
       const tsLo = view.getUint32(12, true);
       const tsHi = view.getUint32(16, true);
       const timestampUs = tsHi * 4294967296 + tsLo;
+      const payload = new Uint8Array(evt.data, 20);
 
-      if (!decoder || decoder.state !== "configured") {
-        ensureDecoder(configuredCodec ?? "avc1.42e01f", width || 1280, height || 720);
-      }
-      if (!decoder || decoder.state !== "configured") return;
-
-      if (!sawKeyframe) {
-        if (!isKey) return;
-        sawKeyframe = true;
-      }
-
-      // Drop stale queued frames if GPU decoder briefly lags so latency stays minimal
-      if (decoder.decodeQueueSize > 3 && !isKey) {
+      // Buffer arriving frames while async isConfigSupported() is in flight so frame-1 IDR is never dropped
+      if (configuringCodec !== null) {
+        if (isKey) {
+          pendingChunks = [{ isKey, timestampUs, payload }];
+        } else if (pendingChunks.length < 8) {
+          pendingChunks.push({ isKey, timestampUs, payload });
+        }
         return;
       }
 
-      try {
-        const payload = new Uint8Array(evt.data, 20);
-        decoder.decode(
-          new EncodedVideoChunk({
-            type: isKey ? "key" : "delta",
-            timestamp: timestampUs,
-            data: payload,
-          })
-        );
-      } catch {
-        fallback();
+      if (!decoder || decoder.state !== "configured") {
+        ensureDecoder(configuredCodec ?? "avc1.42e01f", width || 1280, height || 720);
+        if (configuringCodec !== null) {
+          if (isKey) pendingChunks = [{ isKey, timestampUs, payload }];
+          return;
+        }
       }
+      decodeChunk(isKey, timestampUs, payload);
     };
 
     ws.onerror = () => fallback();
     ws.onclose = () => {
-      if (disposed) return;
+      if (disposed.current) return;
       if (!gotAnyFrame) {
         fallback();
       } else {
         reconnectTimer = window.setTimeout(() => {
-          if (!disposed) setReconnectNonce((n) => n + 1);
+          if (!disposed.current) setReconnectNonce((n) => n + 1);
         }, 1000);
       }
     };
 
     return () => {
-      disposed = true;
+      disposed.current = true;
       window.clearTimeout(startupTimer);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       try {
