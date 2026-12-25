@@ -279,76 +279,33 @@ impl OnnxVisionEngine {
         }
     }
 
-    /// Run person detection via RTMDet ONNX (`[1, 3, 640, 640]`), returning normalized person detections.
+    /// Run person detection via RTMDet ONNX (`[1, 3, 640, 640]`) with adaptive crowd-tile
+    /// re-detection, group-wrapper suppression, and head-aware crowd NMS so closely grouped
+    /// people (e.g., choirs) stay separated into individual targets.
     pub fn detect_persons(&mut self, bgra: &[u8], width: u32, height: u32) -> Vec<RawDetection> {
         #[cfg(feature = "onnx")]
         {
-            let Some(ref mut sess) = self.detector else {
+            if self.detector.is_none() {
                 return Vec::new();
-            };
-            let (input_vec, scale, pad_x, pad_y) = preprocess_letterbox_640(bgra, width, height);
-            let Ok(tensor) = ort::value::Tensor::from_array(([1usize, 3, 640, 640], input_vec)) else {
-                return Vec::new();
-            };
-            let Ok(outputs) = sess.run(ort::inputs![tensor]) else {
-                return Vec::new();
-            };
-            // RTMDet ONNX standard outputs: dets [1, N, 5] (x1, y1, x2, y2, score) + labels [1, N]
-            if outputs.len() >= 2 {
-                if let Ok((dets_shape, dets_data)) = outputs[0].try_extract_tensor::<f32>() {
-                    let labels_i64 = outputs[1].try_extract_tensor::<i64>().ok();
-                    let labels_i32 = if labels_i64.is_none() {
-                        outputs[1].try_extract_tensor::<i32>().ok()
-                    } else {
-                        None
-                    };
-                    let n = if dets_shape.len() == 3 {
-                        dets_shape[1].max(0) as usize
-                    } else {
-                        0
-                    };
-                    let mut candidates = Vec::new();
-                    for i in 0..n {
-                        let label = if let Some((_, ref l64)) = labels_i64 {
-                            l64.get(i).copied().unwrap_or(-1)
-                        } else if let Some((_, ref l32)) = labels_i32 {
-                            l32.get(i).copied().unwrap_or(-1) as i64
-                        } else {
-                            -1
-                        };
-                        if label != 0 {
-                            continue; // COCO class 0 = person
-                        }
-                        let base = i * 5;
-                        if base + 4 >= dets_data.len() {
-                            break;
-                        }
-                        let score = dets_data[base + 4];
-                        if score < 0.38 {
-                            continue;
-                        }
-                        let x1 = ((dets_data[base] - pad_x) / scale / width.max(1) as f32).clamp(0.0, 1.0);
-                        let y1 = ((dets_data[base + 1] - pad_y) / scale / height.max(1) as f32).clamp(0.0, 1.0);
-                        let x2 = ((dets_data[base + 2] - pad_x) / scale / width.max(1) as f32).clamp(0.0, 1.0);
-                        let y2 = ((dets_data[base + 3] - pad_y) / scale / height.max(1) as f32).clamp(0.0, 1.0);
-                        if x2 > x1 + 0.018 && y2 > y1 + 0.035 {
-                            candidates.push(RawDetection {
-                                bbox: NormalizedRect {
-                                    x: x1,
-                                    y: y1,
-                                    width: x2 - x1,
-                                    height: y2 - y1,
-                                },
-                                confidence: score,
-                                keypoints: Vec::new(),
-                                embedding: None,
-                            });
-                        }
-                    }
-                    return nms_person_detections(candidates, 0.55, 16);
-                }
             }
-            Vec::new()
+            let full_roi = NormalizedRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            };
+            let mut all_candidates = self.run_detector_on_roi(bgra, width, height, &full_roi, 0.32);
+
+            // Adaptive SAHI-style high-res re-detection on wide/clustered group boxes only
+            // (zero overhead on solo or well-separated shots).
+            let tile_rois = build_crowd_tile_rois(&all_candidates, width, height);
+            for roi in &tile_rois {
+                let extra = self.run_detector_on_roi(bgra, width, height, roi, 0.32);
+                all_candidates.extend(extra);
+            }
+
+            let unwrapped = suppress_group_wrapper_boxes(all_candidates);
+            nms_crowd_person_detections(unwrapped, 32)
         }
 
         #[cfg(not(feature = "onnx"))]
@@ -356,6 +313,91 @@ impl OnnxVisionEngine {
             let _ = (bgra, width, height);
             Vec::new()
         }
+    }
+
+    #[cfg(feature = "onnx")]
+    fn run_detector_on_roi(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        roi: &NormalizedRect,
+        min_score: f32,
+    ) -> Vec<RawDetection> {
+        let Some(ref mut sess) = self.detector else {
+            return Vec::new();
+        };
+        let (input_vec, scale, pad_x, pad_y, roi_x0, roi_y0, roi_w, roi_h) =
+            preprocess_roi_letterbox_640(bgra, width, height, roi);
+        let Ok(tensor) = ort::value::Tensor::from_array(([1usize, 3, 640, 640], input_vec)) else {
+            return Vec::new();
+        };
+        let Ok(outputs) = sess.run(ort::inputs![tensor]) else {
+            return Vec::new();
+        };
+        let inv_w = 1.0 / width.max(1) as f32;
+        let inv_h = 1.0 / height.max(1) as f32;
+        // RTMDet ONNX standard outputs: dets [1, N, 5] (x1, y1, x2, y2, score) + labels [1, N]
+        if outputs.len() >= 2 {
+            if let Ok((dets_shape, dets_data)) = outputs[0].try_extract_tensor::<f32>() {
+                let labels_i64 = outputs[1].try_extract_tensor::<i64>().ok();
+                let labels_i32 = if labels_i64.is_none() {
+                    outputs[1].try_extract_tensor::<i32>().ok()
+                } else {
+                    None
+                };
+                let n = if dets_shape.len() == 3 {
+                    dets_shape[1].max(0) as usize
+                } else {
+                    0
+                };
+                let mut candidates = Vec::new();
+                for i in 0..n {
+                    let label = if let Some((_, ref l64)) = labels_i64 {
+                        l64.get(i).copied().unwrap_or(-1)
+                    } else if let Some((_, ref l32)) = labels_i32 {
+                        l32.get(i).copied().unwrap_or(-1) as i64
+                    } else {
+                        -1
+                    };
+                    if label != 0 {
+                        continue; // COCO class 0 = person
+                    }
+                    let base = i * 5;
+                    if base + 4 >= dets_data.len() {
+                        break;
+                    }
+                    let score = dets_data[base + 4];
+                    if score < min_score {
+                        continue;
+                    }
+                    let local_x1 = ((dets_data[base] - pad_x) / scale).clamp(0.0, roi_w);
+                    let local_y1 = ((dets_data[base + 1] - pad_y) / scale).clamp(0.0, roi_h);
+                    let local_x2 = ((dets_data[base + 2] - pad_x) / scale).clamp(0.0, roi_w);
+                    let local_y2 = ((dets_data[base + 3] - pad_y) / scale).clamp(0.0, roi_h);
+
+                    let x1 = ((roi_x0 + local_x1) * inv_w).clamp(0.0, 1.0);
+                    let y1 = ((roi_y0 + local_y1) * inv_h).clamp(0.0, 1.0);
+                    let x2 = ((roi_x0 + local_x2) * inv_w).clamp(0.0, 1.0);
+                    let y2 = ((roi_y0 + local_y2) * inv_h).clamp(0.0, 1.0);
+                    if x2 > x1 + 0.015 && y2 > y1 + 0.030 {
+                        candidates.push(RawDetection {
+                            bbox: NormalizedRect {
+                                x: x1,
+                                y: y1,
+                                width: x2 - x1,
+                                height: y2 - y1,
+                            },
+                            confidence: score,
+                            keypoints: Vec::new(),
+                            embedding: None,
+                        });
+                    }
+                }
+                return candidates;
+            }
+        }
+        Vec::new()
     }
 
     /// Run 17-keypoint COCO pose estimation via RTMPose SimCC (`[1, 3, 256, 192]`) on a person crop.
@@ -366,13 +408,27 @@ impl OnnxVisionEngine {
         height: u32,
         bbox: &NormalizedRect,
     ) -> Vec<Keypoint2D> {
+        self.estimate_pose_with_pad(bgra, width, height, bbox, false)
+    }
+
+    /// Run 17-keypoint COCO pose estimation with tighter crop padding (`1.08x`) when `crowded`
+    /// is true so neighboring people don't leak into the pose crop.
+    pub fn estimate_pose_with_pad(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        bbox: &NormalizedRect,
+        crowded: bool,
+    ) -> Vec<Keypoint2D> {
         #[cfg(feature = "onnx")]
         {
             let Some(ref mut sess) = self.pose else {
                 return Vec::new();
             };
+            let pad = if crowded { 1.08 } else { 1.25 };
             let (input, crop_x0, crop_y0, crop_w, crop_h) =
-                crop_affine_padded_chw(bgra, width, height, bbox, 192, 256, 1.25);
+                crop_affine_padded_chw(bgra, width, height, bbox, 192, 256, pad);
             let Ok(tensor) = ort::value::Tensor::from_array(([1usize, 3, 256, 192], input)) else {
                 return Vec::new();
             };
@@ -415,7 +471,7 @@ impl OnnxVisionEngine {
 
         #[cfg(not(feature = "onnx"))]
         {
-            let _ = (bgra, width, height, bbox);
+            let _ = (bgra, width, height, bbox, crowded);
             Vec::new()
         }
     }
@@ -459,10 +515,222 @@ fn argmax_f32(slice: &[f32]) -> (usize, f32) {
     (best_i, best_v)
 }
 
-#[cfg(feature = "onnx")]
-fn nms_person_detections(
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn head_region(b: &NormalizedRect) -> NormalizedRect {
+    NormalizedRect {
+        x: (b.x + b.width * 0.10).clamp(0.0, 1.0),
+        y: b.y.clamp(0.0, 1.0),
+        width: (b.width * 0.80).clamp(0.005, 1.0),
+        height: (b.height * 0.35).clamp(0.01, 1.0),
+    }
+}
+
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn box_containment(inner: &NormalizedRect, outer: &NormalizedRect) -> f32 {
+    let x1 = inner.x.max(outer.x);
+    let y1 = inner.y.max(outer.y);
+    let x2 = (inner.x + inner.width).min(outer.x + outer.width);
+    let y2 = (inner.y + inner.height).min(outer.y + outer.height);
+    let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    let inner_area = (inner.width * inner.height).max(1e-6);
+    inter / inner_area
+}
+
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+fn rect_union(a: &NormalizedRect, b: &NormalizedRect) -> NormalizedRect {
+    let x1 = a.x.min(b.x).clamp(0.0, 1.0);
+    let y1 = a.y.min(b.y).clamp(0.0, 1.0);
+    let x2 = (a.x + a.width).max(b.x + b.width).clamp(0.0, 1.0);
+    let y2 = (a.y + a.height).max(b.y + b.height).clamp(0.0, 1.0);
+    NormalizedRect {
+        x: x1,
+        y: y1,
+        width: (x2 - x1).max(0.01),
+        height: (y2 - y1).max(0.01),
+    }
+}
+
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+fn pad_roi(b: &NormalizedRect, pad_frac: f32) -> NormalizedRect {
+    let px = b.width * pad_frac;
+    let py = b.height * pad_frac;
+    let x1 = (b.x - px).clamp(0.0, 1.0);
+    let y1 = (b.y - py).clamp(0.0, 1.0);
+    let x2 = (b.x + b.width + px).clamp(0.0, 1.0);
+    let y2 = (b.y + b.height + py).clamp(0.0, 1.0);
+    NormalizedRect {
+        x: x1,
+        y: y1,
+        width: (x2 - x1).max(0.01),
+        height: (y2 - y1).max(0.01),
+    }
+}
+
+/// Identify up to 2 high-res tile ROIs for wide/fused group boxes or tight multi-person clusters
+/// (e.g., choir risers). Returns empty on solo or well-separated shots for zero overhead.
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn build_crowd_tile_rois(
+    dets: &[RawDetection],
+    frame_w: u32,
+    frame_h: u32,
+) -> Vec<NormalizedRect> {
+    if dets.is_empty() {
+        return Vec::new();
+    }
+    let wf = frame_w.max(1) as f32;
+    let hf = frame_h.max(1) as f32;
+    let mut seeds: Vec<NormalizedRect> = Vec::new();
+
+    // 1. Suspiciously wide boxes likely enclosing 2+ side-by-side people
+    for d in dets {
+        let b = &d.bbox;
+        let aspect = (b.width * wf) / (b.height * hf).max(1.0);
+        if aspect >= 0.78 && b.height <= 0.78 {
+            seeds.push(pad_roi(b, 0.15));
+        }
+    }
+
+    // 2. Tight clusters of >= 2 people in crowded scenes (>= 3 detections)
+    if dets.len() >= 3 {
+        let mut visited = vec![false; dets.len()];
+        for i in 0..dets.len() {
+            if visited[i] {
+                continue;
+            }
+            let mut stack = vec![i];
+            visited[i] = true;
+            let mut members = Vec::new();
+            while let Some(cur) = stack.pop() {
+                members.push(cur);
+                let a = &dets[cur].bbox;
+                for j in 0..dets.len() {
+                    if visited[j] {
+                        continue;
+                    }
+                    let b = &dets[j].bbox;
+                    let y_overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                    let min_h = a.height.min(b.height).max(0.01);
+                    let gap_x = a.x.max(b.x) - (a.x + a.width).min(b.x + b.width);
+                    if y_overlap / min_h >= 0.30 && gap_x <= 0.04 {
+                        visited[j] = true;
+                        stack.push(j);
+                    }
+                }
+            }
+            if members.len() >= 2 {
+                let mut u = dets[members[0]].bbox;
+                for &m in &members[1..] {
+                    u = rect_union(&u, &dets[m].bbox);
+                }
+                if u.height <= 0.68 && u.width <= 0.80 {
+                    seeds.push(pad_roi(&u, 0.15));
+                }
+            }
+        }
+    }
+
+    // Merge overlapping or nearby tile ROIs
+    let mut merged: Vec<NormalizedRect> = Vec::new();
+    for s in seeds {
+        let mut cur = s;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut next = Vec::with_capacity(merged.len());
+            for m in merged.drain(..) {
+                let gap_x = cur.x.max(m.x) - (cur.x + cur.width).min(m.x + m.width);
+                let gap_y = cur.y.max(m.y) - (cur.y + cur.height).min(m.y + m.height);
+                if crate::tracker::rect_iou(&cur, &m) > 0.25 || (gap_x < 0.03 && gap_y < 0.03) {
+                    cur = rect_union(&cur, &m);
+                    changed = true;
+                } else {
+                    next.push(m);
+                }
+            }
+            merged = next;
+        }
+        merged.push(cur);
+    }
+
+    // Drop ROIs that already span nearly the whole frame (no resolution gain)
+    merged.retain(|r| !(r.width >= 0.82 && r.height >= 0.82));
+    merged.sort_by(|a, b| (b.width * b.height).total_cmp(&(a.width * a.height)));
+    merged.truncate(2);
+    merged
+}
+
+/// Remove fused group wrapper boxes that enclose >= 2 mutually distinct smaller person detections.
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn suppress_group_wrapper_boxes(mut dets: Vec<RawDetection>) -> Vec<RawDetection> {
+    if dets.len() < 3 {
+        return dets;
+    }
+
+    // Deduplicate near-identical boxes across full-frame & tile passes first
+    dets.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+    let mut deduped: Vec<RawDetection> = Vec::with_capacity(dets.len());
+    for d in dets {
+        if !deduped
+            .iter()
+            .any(|k| crate::tracker::rect_iou(&k.bbox, &d.bbox) > 0.78)
+        {
+            deduped.push(d);
+        }
+    }
+
+    let n = deduped.len();
+    let mut drop_mask = vec![false; n];
+    for p_idx in 0..n {
+        let pb = &deduped[p_idx].bbox;
+        let p_area = (pb.width * pb.height).max(1e-6);
+
+        let mut children: Vec<usize> = (0..n)
+            .filter(|&c_idx| {
+                if c_idx == p_idx {
+                    return false;
+                }
+                let cb = &deduped[c_idx].bbox;
+                let c_area = cb.width * cb.height;
+                c_area < 0.72 * p_area && box_containment(cb, pb) >= 0.58
+            })
+            .collect();
+
+        if children.len() < 2 {
+            continue;
+        }
+        // Greedily count mutually distinct enclosed people (distinct body & head)
+        children.sort_by(|&a, &b| deduped[b].confidence.total_cmp(&deduped[a].confidence));
+        let mut distinct: Vec<usize> = Vec::new();
+        for c_idx in children {
+            let cb = &deduped[c_idx].bbox;
+            let ch = head_region(cb);
+            let overlaps_counted = distinct.iter().any(|&k_idx| {
+                let kb = &deduped[k_idx].bbox;
+                let kh = head_region(kb);
+                crate::tracker::rect_iou(cb, kb) > 0.48
+                    || crate::tracker::rect_iou(&ch, &kh) > 0.40
+            });
+            if !overlaps_counted {
+                distinct.push(c_idx);
+            }
+        }
+        if distinct.len() >= 2 {
+            drop_mask[p_idx] = true;
+        }
+    }
+
+    deduped
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, d)| if drop_mask[i] { None } else { Some(d) })
+        .collect()
+}
+
+/// Head-aware crowd NMS: keeps closely-standing or staggered choir members whose heads are
+/// separate, while suppressing duplicate detections on the same person.
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn nms_crowd_person_detections(
     mut dets: Vec<RawDetection>,
-    iou_thresh: f32,
     max_keep: usize,
 ) -> Vec<RawDetection> {
     dets.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
@@ -471,9 +739,36 @@ fn nms_person_detections(
         if kept.len() >= max_keep {
             break;
         }
-        let suppressed = kept
-            .iter()
-            .any(|k| crate::tracker::rect_iou(&k.bbox, &cand.bbox) > iou_thresh);
+        let cand_head = head_region(&cand.bbox);
+        let cand_area = (cand.bbox.width * cand.bbox.height).max(1e-6);
+        let suppressed = kept.iter().any(|k| {
+            let overall_iou = crate::tracker::rect_iou(&k.bbox, &cand.bbox);
+            if overall_iou > 0.72 {
+                return true;
+            }
+            let k_head = head_region(&k.bbox);
+            let h_iou = crate::tracker::rect_iou(&k_head, &cand_head);
+            if overall_iou > 0.48 && h_iou > 0.42 {
+                return true;
+            }
+            let k_area = (k.bbox.width * k.bbox.height).max(1e-6);
+            let ix1 = k.bbox.x.max(cand.bbox.x);
+            let iy1 = k.bbox.y.max(cand.bbox.y);
+            let ix2 = (k.bbox.x + k.bbox.width).min(cand.bbox.x + cand.bbox.width);
+            let iy2 = (k.bbox.y + k.bbox.height).min(cand.bbox.y + cand.bbox.height);
+            let inter = (ix2 - ix1).max(0.0) * (iy2 - iy1).max(0.0);
+            let iomin = inter / k_area.min(cand_area);
+            let hx1 = k_head.x.max(cand_head.x);
+            let hy1 = k_head.y.max(cand_head.y);
+            let hx2 = (k_head.x + k_head.width).min(cand_head.x + cand_head.width);
+            let hy2 = (k_head.y + k_head.height).min(cand_head.y + cand_head.height);
+            let h_inter = (hx2 - hx1).max(0.0) * (hy2 - hy1).max(0.0);
+            let h_iomin = h_inter
+                / (k_head.width * k_head.height)
+                    .min(cand_head.width * cand_head.height)
+                    .max(1e-6);
+            iomin > 0.85 && (h_iou > 0.55 || h_iomin > 0.85)
+        });
         if !suppressed {
             kept.push(cand);
         }
@@ -516,15 +811,27 @@ fn sample_bilinear_bgra(bgra: &[u8], w: usize, h: usize, sx: f32, sy: f32) -> (f
 }
 
 #[cfg(feature = "onnx")]
-fn preprocess_letterbox_640(bgra: &[u8], width: u32, height: u32) -> (Vec<f32>, f32, f32, f32) {
+fn preprocess_roi_letterbox_640(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    roi: &NormalizedRect,
+) -> (Vec<f32>, f32, f32, f32, f32, f32, f32, f32) {
     let dst = 640usize;
-    let scale = (dst as f32 / width.max(1) as f32).min(dst as f32 / height.max(1) as f32);
-    let new_w = (width as f32 * scale).round() as usize;
-    let new_h = (height as f32 * scale).round() as usize;
+    let wf = width.max(1) as f32;
+    let hf = height.max(1) as f32;
+    let roi_x0 = (roi.x * wf).clamp(0.0, (wf - 1.0).max(0.0));
+    let roi_y0 = (roi.y * hf).clamp(0.0, (hf - 1.0).max(0.0));
+    let roi_w = (roi.width * wf).clamp(1.0, (wf - roi_x0).max(1.0));
+    let roi_h = (roi.height * hf).clamp(1.0, (hf - roi_y0).max(1.0));
+
+    let scale = (dst as f32 / roi_w).min(dst as f32 / roi_h);
+    let new_w = ((roi_w * scale).round() as usize).clamp(1, dst);
+    let new_h = ((roi_h * scale).round() as usize).clamp(1, dst);
     let pad_x = (dst - new_w) / 2;
     let pad_y = (dst - new_h) / 2;
 
-    // Empirically verified: MMDeploy RTMDet-s expects BGR centered with pad_val = 114.0
+    // Empirically verified: MMDeploy RTMDet-s/m expects BGR centered with pad_val = 114.0
     let mean = [103.53_f32, 116.28, 123.675];
     let std = [57.375_f32, 57.12, 58.395];
     let pad_b = (114.0 - mean[0]) / std[0];
@@ -540,22 +847,65 @@ fn preprocess_letterbox_640(bgra: &[u8], width: u32, height: u32) -> (Vec<f32>, 
     let w = width.max(1) as usize;
     let h = height.max(1) as usize;
     if bgra.len() < w * h * 4 {
-        return (out, scale, pad_x as f32, pad_y as f32);
+        return (out, scale, pad_x as f32, pad_y as f32, roi_x0, roi_y0, roi_w, roi_h);
     }
     let inv_scale = 1.0 / scale.max(1e-6);
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+
+    // Precompute X bilinear indices & weights once per ROI for fast dev-mode throughput
+    let x_lut: Vec<(usize, usize, f32)> = (0..new_w)
+        .map(|dx| {
+            let sx = (roi_x0 + (dx as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_x);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            (x0 * 4, x1 * 4, sx - x0 as f32)
+        })
+        .collect();
+
+    let inv_s0 = 1.0 / std[0];
+    let inv_s1 = 1.0 / std[1];
+    let inv_s2 = 1.0 / std[2];
 
     for dy in 0..new_h {
-        let sy = (dy as f32 + 0.5) * inv_scale - 0.5;
-        for dx in 0..new_w {
-            let sx = (dx as f32 + 0.5) * inv_scale - 0.5;
-            let (b, g, r) = sample_bilinear_bgra(bgra, w, h, sx, sy);
-            let di = (dy + pad_y) * dst + (dx + pad_x);
-            out[di] = (b - mean[0]) / std[0]; // B
-            out[plane + di] = (g - mean[1]) / std[1]; // G
-            out[2 * plane + di] = (r - mean[2]) / std[2]; // R
+        let sy = (roi_y0 + (dy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, max_y);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        let ify = 1.0 - fy;
+        let row0 = y0 * w * 4;
+        let row1 = y1 * w * 4;
+        let dst_row = (dy + pad_y) * dst + pad_x;
+
+        for (dx, &(ox0, ox1, fx)) in x_lut.iter().enumerate() {
+            let ifx = 1.0 - fx;
+            let w00 = ifx * ify;
+            let w10 = fx * ify;
+            let w01 = ifx * fy;
+            let w11 = fx * fy;
+            let i00 = row0 + ox0;
+            let i10 = row0 + ox1;
+            let i01 = row1 + ox0;
+            let i11 = row1 + ox1;
+            let b = bgra[i00] as f32 * w00
+                + bgra[i10] as f32 * w10
+                + bgra[i01] as f32 * w01
+                + bgra[i11] as f32 * w11;
+            let g = bgra[i00 + 1] as f32 * w00
+                + bgra[i10 + 1] as f32 * w10
+                + bgra[i01 + 1] as f32 * w01
+                + bgra[i11 + 1] as f32 * w11;
+            let r = bgra[i00 + 2] as f32 * w00
+                + bgra[i10 + 2] as f32 * w10
+                + bgra[i01 + 2] as f32 * w01
+                + bgra[i11 + 2] as f32 * w11;
+            let di = dst_row + dx;
+            out[di] = (b - mean[0]) * inv_s0; // B
+            out[plane + di] = (g - mean[1]) * inv_s1; // G
+            out[2 * plane + di] = (r - mean[2]) * inv_s2; // R
         }
     }
-    (out, scale, pad_x as f32, pad_y as f32)
+    (out, scale, pad_x as f32, pad_y as f32, roi_x0, roi_y0, roi_w, roi_h)
 }
 
 /// Aspect-ratio-preserving top-down affine crop (matching MMPose `TopdownAffine` with `1.25x`
@@ -718,20 +1068,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn crowd_tiling_group_wrapper_suppression_and_head_aware_nms() {
+        let det = |x: f32, y: f32, w: f32, h: f32, conf: f32| RawDetection {
+            bbox: NormalizedRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            confidence: conf,
+            keypoints: Vec::new(),
+            embedding: None,
+        };
+
+        // 1. Solo tall standing person -> zero crowd tiles (zero overhead)
+        let solo = vec![det(0.42, 0.12, 0.16, 0.72, 0.90)];
+        assert!(build_crowd_tile_rois(&solo, 1920, 1080).is_empty());
+
+        // 2. Wide fused choir box -> generates 1 padded tile ROI
+        let fused = vec![det(0.20, 0.25, 0.42, 0.40, 0.78)];
+        let rois = build_crowd_tile_rois(&fused, 1920, 1080);
+        assert_eq!(rois.len(), 1);
+        assert!(rois[0].x < 0.20 && rois[0].width > 0.42);
+
+        // 3. Tight 4-person choir cluster -> generates 1 merged cluster ROI
+        let cluster = vec![
+            det(0.20, 0.30, 0.10, 0.38, 0.80),
+            det(0.29, 0.31, 0.10, 0.38, 0.77),
+            det(0.38, 0.30, 0.10, 0.38, 0.74),
+            det(0.47, 0.32, 0.10, 0.38, 0.70),
+        ];
+        let croi = build_crowd_tile_rois(&cluster, 1920, 1080);
+        assert_eq!(croi.len(), 1);
+        assert!(croi[0].width > 0.37 && croi[0].width < 0.82);
+
+        // 4. Group wrapper box (0.78) enclosing 3 individual singers (0.65, 0.62, 0.58) is dropped
+        let with_wrapper = vec![
+            det(0.18, 0.24, 0.46, 0.46, 0.78), // fused choir wrapper
+            det(0.20, 0.26, 0.13, 0.42, 0.65), // singer 1
+            det(0.34, 0.26, 0.13, 0.42, 0.62), // singer 2
+            det(0.48, 0.26, 0.13, 0.42, 0.58), // singer 3
+            det(0.202, 0.262, 0.128, 0.418, 0.50), // near-identical tile duplicate of singer 1
+        ];
+        let unwrapped = suppress_group_wrapper_boxes(with_wrapper);
+        assert_eq!(unwrapped.len(), 3, "wrapper & near-duplicate should be dropped, keeping 3 singers");
+        assert!(unwrapped.iter().all(|d| d.bbox.width < 0.20));
+
+        // 5. Single person with one smaller inner torso box is NOT falsely dropped
+        let single_with_inner = vec![
+            det(0.30, 0.15, 0.20, 0.65, 0.88),
+            det(0.32, 0.28, 0.15, 0.30, 0.45),
+            det(0.75, 0.20, 0.15, 0.60, 0.82),
+        ];
+        let kept_single = suppress_group_wrapper_boxes(single_with_inner);
+        assert_eq!(kept_single.len(), 3);
+
+        // 6. Head-aware crowd NMS keeps staggered overlapping singers with separate heads,
+        //    while collapsing duplicate detections sharing the same head
+        let crowd_nms_in = vec![
+            det(0.30, 0.20, 0.18, 0.50, 0.86), // front singer
+            det(0.37, 0.14, 0.18, 0.50, 0.79), // staggered singer behind (high overlap, separate head)
+            det(0.31, 0.21, 0.17, 0.49, 0.62), // duplicate of front singer (high body + head IoU)
+            det(0.32, 0.205, 0.12, 0.22, 0.41), // head/torso sub-box inside front singer
+        ];
+        let nms_out = nms_crowd_person_detections(crowd_nms_in, 32);
+        assert_eq!(nms_out.len(), 2, "both staggered singers must survive while duplicates collapse");
+
+        // Tiny slice passes through unchanged
+        assert_eq!(suppress_group_wrapper_boxes(vec![det(0.1, 0.1, 0.2, 0.4, 0.8)]).len(), 1);
+        assert!(build_crowd_tile_rois(&[], 1920, 1080).is_empty());
+    }
+
     #[cfg(feature = "onnx")]
     #[test]
     fn inspect_and_run_downloaded_onnx_models() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models");
-        if !dir.join("rtmdet-s.onnx").exists() {
-            println!("Skipping ONNX inspection test: models/rtmdet-s.onnx not present");
+        if !dir.join("rtmdet-m.onnx").exists() && !dir.join("rtmdet-s.onnx").exists() {
+            println!("Skipping ONNX inspection test: no RTMDet model present in models/");
             return;
         }
         let mut engine = OnnxVisionEngine::load_from_dir(&dir);
-        assert!(engine.has_neural_detector(), "rtmdet-s.onnx must load");
+        assert!(engine.has_neural_detector(), "RTMDet model must load");
         assert!(engine.has_pose_model(), "rtmpose-s.onnx must load");
 
         if let Some(ref det) = engine.detector {
-            println!("=== RTMDet-s ===");
+            println!("=== Detector ({}) ===", engine.status.models[0].filename);
             for i in det.inputs() {
                 println!("  IN : {} -> {:?}", i.name(), i.dtype());
             }
@@ -788,27 +1210,31 @@ mod tests {
         assert_eq!(kps.len(), 17, "RTMPose-s must emit 17 COCO keypoints");
         assert!(kps.iter().all(|k| (0.0..=1.0).contains(&k.x) && (0.0..=1.0).contains(&k.y) && (0.0..=1.0).contains(&k.score)));
 
-        // Optional end-to-end check on real decoded COCO photo if present in $TEMP
+        // Optional end-to-end crowd check on real multi-person photo if present in $TEMP
         let temp_dir = std::env::temp_dir();
-        let bgra_path = temp_dir.join("stagelock_demo.bgra");
-        let meta_path = temp_dir.join("stagelock_demo.txt");
+        let bgra_path = temp_dir.join("stagelock_crowd.bgra");
+        let meta_path = temp_dir.join("stagelock_crowd.txt");
         if bgra_path.exists() && meta_path.exists() {
             let meta = std::fs::read_to_string(&meta_path).unwrap();
             let mut it = meta.split_whitespace();
             let dw: u32 = it.next().unwrap().parse().unwrap();
             let dh: u32 = it.next().unwrap().parse().unwrap();
             let img = std::fs::read(&bgra_path).unwrap();
+            let _ = engine.detect_persons(&img, dw, dh); // warmup
+            let t_crowd = std::time::Instant::now();
             let real_dets = engine.detect_persons(&img, dw, dh);
-            assert!(
-                !real_dets.is_empty(),
-                "expected RTMDet to detect real people in stagelock_demo.bgra"
+            let crowd_ms = t_crowd.elapsed().as_secs_f32() * 1000.0;
+            println!(
+                "Crowd photo ({dw}x{dh}): {} separated detections in {:.1}ms",
+                real_dets.len(),
+                crowd_ms
             );
             let mut verified = 0usize;
-            for d in &real_dets {
-                let kp = engine.estimate_pose(&img, dw, dh, &d.bbox);
+            for (idx, d) in real_dets.iter().enumerate() {
+                let kp = engine.estimate_pose_with_pad(&img, dw, dh, &d.bbox, true);
                 let (ok, adj) = crate::pipeline::evaluate_human_pose(d.confidence, &d.bbox, &kp);
                 println!(
-                    "  real det conf={:.3} -> ok={ok} adj={adj:.3} bbox=({:.2},{:.2},{:.2}x{:.2})",
+                    "  crowd[{idx}] conf={:.3} -> ok={ok} adj={adj:.3} bbox=({:.2},{:.2},{:.2}x{:.2})",
                     d.confidence, d.bbox.x, d.bbox.y, d.bbox.width, d.bbox.height
                 );
                 if ok {
@@ -816,8 +1242,8 @@ mod tests {
                 }
             }
             assert!(
-                verified >= 3,
-                "expected pose-verified human detections >= 3, got {verified} of {}",
+                verified >= 4,
+                "expected >= 4 separated pose-verified people in crowd photo, got {verified} of {}",
                 real_dets.len()
             );
         }

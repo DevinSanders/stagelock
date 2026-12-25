@@ -204,11 +204,37 @@ impl CameraVisionPipeline {
 
         // Enrich each detection with Pose (if neural model loaded), Re-ID embedding (OSNet or Spatial HSV),
         // and Face-ROI Tenengrad focus sharpness!
-        // Under neural detection with crowded scenes (>8 people), run pose every frame on the
-        // locked subject (nearest detection to last locked bbox) plus up to 8 largest/highest-conf
-        // detections so every candidate is pose-verified at 30fps.
+        // Under neural detection with crowded scenes (>16 people), run pose every frame on the
+        // locked subject (nearest detection to last locked bbox) plus up to 16 highest-confidence
+        // detections (not area-weighted, so giant group boxes never crowd out individual singers).
         let neural_pose_gate = self.engine.has_neural_detector() && self.engine.has_pose_model();
-        let pose_budget: Vec<bool> = if neural_pose_gate && dets.len() > 8 {
+        let det_crowded: Vec<bool> = dets
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                dets.iter().enumerate().any(|(j, b)| {
+                    if i == j {
+                        return false;
+                    }
+                    if crate::tracker::rect_iou(&a.bbox, &b.bbox) > 0.08 {
+                        return true;
+                    }
+                    let y_overlap = (a.bbox.y + a.bbox.height).min(b.bbox.y + b.bbox.height)
+                        - a.bbox.y.max(b.bbox.y);
+                    let min_h = a.bbox.height.min(b.bbox.height).max(0.01);
+                    if y_overlap / min_h < 0.35 {
+                        return false;
+                    }
+                    let gap_x = a
+                        .bbox
+                        .x
+                        .max(b.bbox.x)
+                        - (a.bbox.x + a.bbox.width).min(b.bbox.x + b.bbox.width);
+                    gap_x < 0.025
+                })
+            })
+            .collect();
+        let pose_budget: Vec<bool> = if neural_pose_gate && dets.len() > 16 {
             let mut flags = vec![false; dets.len()];
             let mut locked_idx: Option<usize> = None;
             if let Some(lb) = self.tracker.locked_track_bbox() {
@@ -226,17 +252,13 @@ impl CameraVisionPipeline {
                     })
                     .map(|(i, _)| i);
             }
-            let mut remaining = 8usize;
+            let mut remaining = 16usize;
             if let Some(idx) = locked_idx {
                 flags[idx] = true;
                 remaining = remaining.saturating_sub(1);
             }
             let mut order: Vec<usize> = (0..dets.len()).collect();
-            order.sort_by(|&a, &b| {
-                let sa = dets[a].bbox.width * dets[a].bbox.height * dets[a].confidence;
-                let sb = dets[b].bbox.width * dets[b].bbox.height * dets[b].confidence;
-                sb.total_cmp(&sa)
-            });
+            order.sort_by(|&a, &b| dets[b].confidence.total_cmp(&dets[a].confidence));
             for idx in order {
                 if remaining == 0 {
                     break;
@@ -256,16 +278,28 @@ impl CameraVisionPipeline {
 
         for (idx, mut det) in dets.into_iter().enumerate() {
             if det.keypoints.is_empty() && pose_budget[idx] {
-                det.keypoints = self.engine.estimate_pose(bgra, width, height, &det.bbox);
+                det.keypoints = self.engine.estimate_pose_with_pad(
+                    bgra,
+                    width,
+                    height,
+                    &det.bbox,
+                    det_crowded[idx],
+                );
             }
 
             if neural_pose_gate {
-                let (is_human, adj_conf) =
-                    evaluate_human_pose(det.confidence, &det.bbox, &det.keypoints);
-                if !is_human {
-                    continue;
+                if det.keypoints.is_empty() {
+                    if !pose_budget[idx] && det.confidence < 0.48 {
+                        continue;
+                    }
+                } else {
+                    let (is_human, adj_conf) =
+                        evaluate_human_pose(det.confidence, &det.bbox, &det.keypoints);
+                    if !is_human {
+                        continue;
+                    }
+                    det.confidence = adj_conf;
                 }
-                det.confidence = adj_conf;
             }
 
             if det.embedding.is_none() {

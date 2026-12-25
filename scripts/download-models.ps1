@@ -10,9 +10,9 @@ New-Item -ItemType Directory -Force -Path $modelsDir | Out-Null
 
 $downloads = @(
     @{
-        Name = "RTMDet-s Person Detector (Apache-2.0)"
-        File = "rtmdet-s.onnx"
-        Url  = "https://huggingface.co/ziq/rtm/resolve/main/rtmdet-s.onnx"
+        Name = "RTMDet-m Person Detector (Apache-2.0)"
+        File = "rtmdet-m.onnx"
+        Url  = "https://huggingface.co/ziq/rtm/resolve/main/rtmdet-m.onnx"
     },
     @{
         Name = "RTMPose-s 17-Keypoint Pose (Apache-2.0)"

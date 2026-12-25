@@ -285,7 +285,13 @@ impl BotSortTracker {
                     if iou < 0.08 && sim < 0.80 {
                         continue;
                     }
-                    let cost = 0.50 * (1.0 - iou) + 0.50 * (1.0 - sim);
+                    // In crowded groups (e.g., matching choir robes), prioritize spatial overlap
+                    // over clothing similarity so adjacent people don't swap track IDs.
+                    let cost = if det_overlapping[di] {
+                        0.70 * (1.0 - iou) + 0.30 * (1.0 - sim)
+                    } else {
+                        0.50 * (1.0 - iou) + 0.50 * (1.0 - sim)
+                    };
                     if cost < 0.65 {
                         pairs.push((cost, ti, di));
                     }
