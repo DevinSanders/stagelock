@@ -35,6 +35,40 @@ pub struct VisionEngineStatus {
     pub models: Vec<ModelFileStatus>,
 }
 
+const DETECTOR_MODEL_CANDIDATES: &[&str] = &[
+    "rtmdet-m.onnx",
+    "rtmdet_m.onnx",
+    "rtmdet-s.onnx",
+    "rtmdet_s.onnx",
+];
+
+fn dir_has_onnx_model(dir: &Path) -> bool {
+    DETECTOR_MODEL_CANDIDATES
+        .iter()
+        .any(|name| dir.join(name).exists())
+}
+
+fn find_models_dir_from(starts: &[PathBuf]) -> PathBuf {
+    let mut first_existing: Option<PathBuf> = None;
+    for start in starts {
+        let mut cursor = Some(start.as_path());
+        for _ in 0..6 {
+            let Some(dir) = cursor else { break };
+            let candidate = dir.join("models");
+            if candidate.is_dir() {
+                if dir_has_onnx_model(&candidate) {
+                    return candidate;
+                }
+                if first_existing.is_none() {
+                    first_existing = Some(candidate);
+                }
+            }
+            cursor = dir.parent();
+        }
+    }
+    first_existing.unwrap_or_else(|| PathBuf::from("models"))
+}
+
 pub fn default_models_dir() -> PathBuf {
     if let Some(env_dir) = std::env::var("STAGELOCK_MODELS_DIR")
         .ok()
@@ -42,19 +76,16 @@ pub fn default_models_dir() -> PathBuf {
     {
         return PathBuf::from(env_dir);
     }
-    let cwd_models = PathBuf::from("models");
-    if cwd_models.exists() {
-        return cwd_models;
+    let mut starts = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
-            let repo_models = root.join("models");
-            if repo_models.exists() {
-                return repo_models;
-            }
+        if let Some(parent) = exe.parent() {
+            starts.push(parent.to_path_buf());
         }
     }
-    cwd_models
+    find_models_dir_from(&starts)
 }
 
 fn resolve_model_file(models_dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
@@ -69,7 +100,7 @@ fn resolve_model_file(models_dir: &Path, candidates: &[&str]) -> Option<PathBuf>
 
 pub fn probe_vision_status(models_dir: &Path) -> VisionEngineStatus {
     let specs: [(&str, &[&str], &str); 3] = [
-        ("detector", &["rtmdet-s.onnx", "rtmdet_s.onnx"], "Apache-2.0"),
+        ("detector", DETECTOR_MODEL_CANDIDATES, "Apache-2.0"),
         ("pose", &["rtmpose-s.onnx", "rtmpose_s.onnx"], "Apache-2.0"),
         ("reid", &["osnet_x0_25.onnx"], "MIT"),
     ];
@@ -199,9 +230,15 @@ impl OnnxVisionEngine {
                 }
             };
 
-            let detector = load_session(&["rtmdet-s.onnx", "rtmdet_s.onnx"]);
+            let detector = load_session(DETECTOR_MODEL_CANDIDATES);
             let pose = load_session(&["rtmpose-s.onnx", "rtmpose_s.onnx"]);
             let reid = load_session(&["osnet_x0_25.onnx"]);
+            if detector.is_none() {
+                tracing::warn!(
+                    models_dir = %status.models_dir,
+                    "ONNX Runtime compiled in, but no RTMDet detector model loaded — falling back to heuristic detector"
+                );
+            }
             return Self {
                 status,
                 detector,
@@ -287,14 +324,14 @@ impl OnnxVisionEngine {
                             break;
                         }
                         let score = dets_data[base + 4];
-                        if score < 0.30 {
+                        if score < 0.38 {
                             continue;
                         }
                         let x1 = ((dets_data[base] - pad_x) / scale / width.max(1) as f32).clamp(0.0, 1.0);
                         let y1 = ((dets_data[base + 1] - pad_y) / scale / height.max(1) as f32).clamp(0.0, 1.0);
                         let x2 = ((dets_data[base + 2] - pad_x) / scale / width.max(1) as f32).clamp(0.0, 1.0);
                         let y2 = ((dets_data[base + 3] - pad_y) / scale / height.max(1) as f32).clamp(0.0, 1.0);
-                        if x2 > x1 + 0.015 && y2 > y1 + 0.025 {
+                        if x2 > x1 + 0.018 && y2 > y1 + 0.035 {
                             candidates.push(RawDetection {
                                 bbox: NormalizedRect {
                                     x: x1,
@@ -445,6 +482,40 @@ fn nms_person_detections(
 }
 
 #[cfg(feature = "onnx")]
+#[inline]
+fn sample_bilinear_bgra(bgra: &[u8], w: usize, h: usize, sx: f32, sy: f32) -> (f32, f32, f32) {
+    let sx = sx.clamp(0.0, (w.saturating_sub(1)) as f32);
+    let sy = sy.clamp(0.0, (h.saturating_sub(1)) as f32);
+    let x0 = sx.floor() as usize;
+    let y0 = sy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    let i00 = (y0 * w + x0) * 4;
+    let i10 = (y0 * w + x1) * 4;
+    let i01 = (y1 * w + x0) * 4;
+    let i11 = (y1 * w + x1) * 4;
+    let b = bgra[i00] as f32 * w00
+        + bgra[i10] as f32 * w10
+        + bgra[i01] as f32 * w01
+        + bgra[i11] as f32 * w11;
+    let g = bgra[i00 + 1] as f32 * w00
+        + bgra[i10 + 1] as f32 * w10
+        + bgra[i01 + 1] as f32 * w01
+        + bgra[i11 + 1] as f32 * w11;
+    let r = bgra[i00 + 2] as f32 * w00
+        + bgra[i10 + 2] as f32 * w10
+        + bgra[i01 + 2] as f32 * w01
+        + bgra[i11 + 2] as f32 * w11;
+    (b, g, r)
+}
+
+#[cfg(feature = "onnx")]
 fn preprocess_letterbox_640(bgra: &[u8], width: u32, height: u32) -> (Vec<f32>, f32, f32, f32) {
     let dst = 640usize;
     let scale = (dst as f32 / width.max(1) as f32).min(dst as f32 / height.max(1) as f32);
@@ -453,7 +524,7 @@ fn preprocess_letterbox_640(bgra: &[u8], width: u32, height: u32) -> (Vec<f32>, 
     let pad_x = (dst - new_w) / 2;
     let pad_y = (dst - new_h) / 2;
 
-    // MMDeploy RTMDet expects BGR order with pad_val = 114.0
+    // Empirically verified: MMDeploy RTMDet-s expects BGR centered with pad_val = 114.0
     let mean = [103.53_f32, 116.28, 123.675];
     let std = [57.375_f32, 57.12, 58.395];
     let pad_b = (114.0 - mean[0]) / std[0];
@@ -466,19 +537,22 @@ fn preprocess_letterbox_640(bgra: &[u8], width: u32, height: u32) -> (Vec<f32>, 
     out[plane..2 * plane].fill(pad_g);
     out[2 * plane..].fill(pad_r);
 
-    let w = width as usize;
-    let max_sx = width.saturating_sub(1) as usize;
-    let max_sy = height.saturating_sub(1) as usize;
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    if bgra.len() < w * h * 4 {
+        return (out, scale, pad_x as f32, pad_y as f32);
+    }
+    let inv_scale = 1.0 / scale.max(1e-6);
 
     for dy in 0..new_h {
-        let sy = ((dy as f32 / scale) as usize).min(max_sy);
+        let sy = (dy as f32 + 0.5) * inv_scale - 0.5;
         for dx in 0..new_w {
-            let sx = ((dx as f32 / scale) as usize).min(max_sx);
-            let si = (sy * w + sx) * 4;
+            let sx = (dx as f32 + 0.5) * inv_scale - 0.5;
+            let (b, g, r) = sample_bilinear_bgra(bgra, w, h, sx, sy);
             let di = (dy + pad_y) * dst + (dx + pad_x);
-            out[di] = (bgra[si] as f32 - mean[0]) / std[0]; // B
-            out[plane + di] = (bgra[si + 1] as f32 - mean[1]) / std[1]; // G
-            out[2 * plane + di] = (bgra[si + 2] as f32 - mean[2]) / std[2]; // R
+            out[di] = (b - mean[0]) / std[0]; // B
+            out[plane + di] = (g - mean[1]) / std[1]; // G
+            out[2 * plane + di] = (r - mean[2]) / std[2]; // R
         }
     }
     (out, scale, pad_x as f32, pad_y as f32)
@@ -496,13 +570,15 @@ fn crop_affine_padded_chw(
     dst_h: usize,
     pad_scale: f32,
 ) -> (Vec<f32>, f32, f32, f32, f32) {
+    // Empirically verified: MMPose RTMPose-s expects RGB ImageNet normalization
     let mean = [123.675_f32, 116.28, 103.53];
     let std = [58.395_f32, 57.12, 57.375];
     let plane = dst_w * dst_h;
     let mut out = vec![0.0_f32; 3 * plane];
-    let w = width as usize;
-    let wf = width.max(1) as f32;
-    let hf = height.max(1) as f32;
+    let w = width.max(1) as usize;
+    let h = height.max(1) as usize;
+    let wf = w as f32;
+    let hf = h as f32;
 
     let aspect = dst_w as f32 / dst_h.max(1) as f32;
     let cx = (bbox.x + bbox.width * 0.5) * wf;
@@ -514,23 +590,25 @@ fn crop_affine_padded_chw(
     let x0 = cx - crop_w * 0.5;
     let y0 = cy - crop_h * 0.5;
 
+    if bgra.len() < w * h * 4 {
+        return (out, x0, y0, crop_w, crop_h);
+    }
+
     for dy in 0..dst_h {
-        let sy_f = y0 + ((dy as f32 + 0.5) / dst_h as f32) * crop_h;
-        if sy_f < 0.0 || sy_f >= hf {
+        let sy = y0 + ((dy as f32 + 0.5) / dst_h as f32) * crop_h - 0.5;
+        if sy < -0.5 || sy >= hf {
             continue; // out-of-bounds stays normalized gray (0.0)
         }
-        let sy = sy_f as usize;
         for dx in 0..dst_w {
-            let sx_f = x0 + ((dx as f32 + 0.5) / dst_w as f32) * crop_w;
-            if sx_f < 0.0 || sx_f >= wf {
+            let sx = x0 + ((dx as f32 + 0.5) / dst_w as f32) * crop_w - 0.5;
+            if sx < -0.5 || sx >= wf {
                 continue;
             }
-            let sx = (sx_f as usize).min(w - 1);
-            let si = (sy * w + sx) * 4;
+            let (b, g, r) = sample_bilinear_bgra(bgra, w, h, sx, sy);
             let di = dy * dst_w + dx;
-            out[di] = (bgra[si + 2] as f32 - mean[0]) / std[0]; // R
-            out[plane + di] = (bgra[si + 1] as f32 - mean[1]) / std[1]; // G
-            out[2 * plane + di] = (bgra[si] as f32 - mean[2]) / std[2]; // B
+            out[di] = (r - mean[0]) / std[0]; // R
+            out[plane + di] = (g - mean[1]) / std[1]; // G
+            out[2 * plane + di] = (b - mean[2]) / std[2]; // B
         }
     }
     (out, x0, y0, crop_w, crop_h)
@@ -622,6 +700,21 @@ mod tests {
         let def_dir = default_models_dir();
         assert!(!def_dir.as_os_str().is_empty());
 
+        // Verify ancestor-walking prefers a models/ dir that actually holds an .onnx file
+        let nested_root = dir.join("nested_test");
+        let empty_sub = nested_root.join("apps").join("desktop");
+        let empty_models = empty_sub.join("models");
+        let real_models = nested_root.join("models");
+        std::fs::create_dir_all(&empty_models).unwrap();
+        std::fs::create_dir_all(&real_models).unwrap();
+        std::fs::write(real_models.join("rtmdet-s.onnx"), b"stub").unwrap();
+        let found = find_models_dir_from(&[empty_sub.clone()]);
+        assert_eq!(found, real_models);
+        // Without any .onnx file, falls back to the first existing models/ directory
+        std::fs::remove_file(real_models.join("rtmdet-s.onnx")).unwrap();
+        let found_empty = find_models_dir_from(&[empty_sub]);
+        assert_eq!(found_empty, empty_models);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -694,6 +787,40 @@ mod tests {
         );
         assert_eq!(kps.len(), 17, "RTMPose-s must emit 17 COCO keypoints");
         assert!(kps.iter().all(|k| (0.0..=1.0).contains(&k.x) && (0.0..=1.0).contains(&k.y) && (0.0..=1.0).contains(&k.score)));
+
+        // Optional end-to-end check on real decoded COCO photo if present in $TEMP
+        let temp_dir = std::env::temp_dir();
+        let bgra_path = temp_dir.join("stagelock_demo.bgra");
+        let meta_path = temp_dir.join("stagelock_demo.txt");
+        if bgra_path.exists() && meta_path.exists() {
+            let meta = std::fs::read_to_string(&meta_path).unwrap();
+            let mut it = meta.split_whitespace();
+            let dw: u32 = it.next().unwrap().parse().unwrap();
+            let dh: u32 = it.next().unwrap().parse().unwrap();
+            let img = std::fs::read(&bgra_path).unwrap();
+            let real_dets = engine.detect_persons(&img, dw, dh);
+            assert!(
+                !real_dets.is_empty(),
+                "expected RTMDet to detect real people in stagelock_demo.bgra"
+            );
+            let mut verified = 0usize;
+            for d in &real_dets {
+                let kp = engine.estimate_pose(&img, dw, dh, &d.bbox);
+                let (ok, adj) = crate::pipeline::evaluate_human_pose(d.confidence, &d.bbox, &kp);
+                println!(
+                    "  real det conf={:.3} -> ok={ok} adj={adj:.3} bbox=({:.2},{:.2},{:.2}x{:.2})",
+                    d.confidence, d.bbox.x, d.bbox.y, d.bbox.width, d.bbox.height
+                );
+                if ok {
+                    verified += 1;
+                }
+            }
+            assert!(
+                verified >= 3,
+                "expected pose-verified human detections >= 3, got {verified} of {}",
+                real_dets.len()
+            );
+        }
     }
 
     trait VisionStatusExt {

@@ -33,7 +33,11 @@ try {
         Write-Host "GStreamer MSVC SDK detected: enabling in-process gst-native low-latency pipeline." -ForegroundColor Cyan
     }
     $modelsDir = Join-Path $repoRoot "models"
-    if ((Test-Path (Join-Path $modelsDir "rtmdet-s.onnx")) -or (Test-Path (Join-Path $modelsDir "rtmdet_s.onnx"))) {
+    if (Test-Path $modelsDir) {
+        $env:STAGELOCK_MODELS_DIR = $modelsDir
+    }
+    $detectorCandidates = @("rtmdet-m.onnx", "rtmdet_m.onnx", "rtmdet-s.onnx", "rtmdet_s.onnx")
+    if ($detectorCandidates | Where-Object { Test-Path (Join-Path $modelsDir $_) }) {
         $cargoFeatures += "onnx-directml"
         Write-Host "ONNX vision models detected in ./models: enabling GPU onnx-directml neural tracking." -ForegroundColor Cyan
     }

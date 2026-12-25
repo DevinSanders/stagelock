@@ -372,6 +372,17 @@ export const App: React.FC = () => {
           <span className={`pill hide-md ${connected ? "ok" : "warn"}`}>
             {connected ? "Engine Online" : "Reconnecting..."}
           </span>
+          {visionStatus && (
+            <button
+              type="button"
+              className={`pill hide-md ${visionStatus.detector_ready ? "ok" : "warn"}`}
+              style={{ cursor: "pointer" }}
+              title={`${visionStatus.active_execution_provider} (${visionStatus.models.filter((m) => m.installed).map((m) => m.filename).join(", ") || "no models"})`}
+              onClick={() => setShowSetupModal(true)}
+            >
+              {visionStatus.detector_ready ? "AI: Neural" : "AI: Fallback"}
+            </button>
+          )}
           <span className="pill hide-lg">{gpuLabel}</span>
           <span className={`pill hide-lg ${capabilities?.ndi_runtime_available ? "ndi" : "warn"}`}>
             {capabilities?.ndi_runtime_available ? "NDI® 6 Ready" : "NDI® Missing"} ·{" "}

@@ -5,7 +5,71 @@
 use std::path::Path;
 use std::time::Instant;
 
-use stagelock_core::{DetectedSubject, TrackingState};
+use stagelock_core::{DetectedSubject, Keypoint2D, NormalizedRect, TrackingState};
+
+/// Two-stage pose-verified human anatomy gate calibrated against empirical RTMPose-s SimCC scores.
+/// Rejects inanimate objects (chairs, podiums, monitors, mic stands, benches, skis) that lack
+/// coherent human keypoints inside the expanded bounding box, while boosting confidence for
+/// real seated or gesturing people.
+pub fn evaluate_human_pose(
+    det_confidence: f32,
+    bbox: &NormalizedRect,
+    keypoints: &[Keypoint2D],
+) -> (bool, f32) {
+    if keypoints.is_empty() {
+        return (true, det_confidence);
+    }
+
+    const KP_THRESH: f32 = 0.35;
+    let pad_x = bbox.width * 0.15;
+    let pad_y = bbox.height * 0.15;
+    let min_x = bbox.x - pad_x;
+    let max_x = bbox.x + bbox.width + pad_x;
+    let min_y = bbox.y - pad_y;
+    let max_y = bbox.y + bbox.height + pad_y;
+
+    let mut total_kps = 0usize;
+    let mut upper_kps = 0usize;
+    let mut kx_min = f32::INFINITY;
+    let mut kx_max = f32::NEG_INFINITY;
+    let mut ky_min = f32::INFINITY;
+    let mut ky_max = f32::NEG_INFINITY;
+
+    for (idx, kp) in keypoints.iter().enumerate() {
+        if kp.score < KP_THRESH {
+            continue;
+        }
+        if kp.x < min_x || kp.x > max_x || kp.y < min_y || kp.y > max_y {
+            continue;
+        }
+        total_kps += 1;
+        if idx <= 6 {
+            upper_kps += 1;
+        }
+        kx_min = kx_min.min(kp.x);
+        kx_max = kx_max.max(kp.x);
+        ky_min = ky_min.min(kp.y);
+        ky_max = ky_max.max(kp.y);
+    }
+
+    let spread_ok = total_kps > 0 && ((kx_max - kx_min) >= 0.02 || (ky_max - ky_min) >= 0.02);
+
+    let is_human = if det_confidence < 0.55 {
+        total_kps >= 4 && upper_kps >= 2 && spread_ok
+    } else if det_confidence < 0.78 {
+        total_kps >= 3 && (upper_kps >= 1 || total_kps >= 5) && spread_ok
+    } else {
+        (total_kps >= 1 && spread_ok) || det_confidence >= 0.85
+    };
+
+    let adjusted_conf = if is_human && total_kps >= 5 && upper_kps >= 2 {
+        (det_confidence + 0.08).min(0.99)
+    } else {
+        det_confidence
+    };
+
+    (is_human, adjusted_conf)
+}
 
 use crate::cmc::CameraMotionCompensator;
 use crate::fallback_detector::FallbackSubjectDetector;
@@ -96,7 +160,7 @@ impl CameraVisionPipeline {
         // Camera Motion Compensation estimated early so fallback click-tracker can compensate camera pan/tilt
         let pending_seed = self.pending_click_seed.take();
         let pending_sync = self.pending_sync_track_id.take();
-        let (cmc_dx, cmc_dy, mut dets, seeded_lock_box) = if self.engine.has_neural_detector() {
+        let (cmc_dx, cmc_dy, dets, seeded_lock_box) = if self.engine.has_neural_detector() {
             let d = self.engine.detect_persons(bgra, width, height);
             let fg: Vec<_> = d.iter().map(|x| x.bbox).collect();
             let (dx, dy) = self.cmc.estimate_shift(bgra, width, height, &fg);
@@ -140,13 +204,11 @@ impl CameraVisionPipeline {
 
         // Enrich each detection with Pose (if neural model loaded), Re-ID embedding (OSNet or Spatial HSV),
         // and Face-ROI Tenengrad focus sharpness!
-        // Under neural detection with crowded scenes (>4 people), run pose every frame on the
-        // locked subject (nearest detection to last locked bbox) plus up to 4 largest/highest-conf
-        // detections so live 30fps preview stays responsive.
-        let pose_budget: Vec<bool> = if self.engine.has_neural_detector()
-            && self.engine.has_pose_model()
-            && dets.len() > 4
-        {
+        // Under neural detection with crowded scenes (>8 people), run pose every frame on the
+        // locked subject (nearest detection to last locked bbox) plus up to 8 largest/highest-conf
+        // detections so every candidate is pose-verified at 30fps.
+        let neural_pose_gate = self.engine.has_neural_detector() && self.engine.has_pose_model();
+        let pose_budget: Vec<bool> = if neural_pose_gate && dets.len() > 8 {
             let mut flags = vec![false; dets.len()];
             let mut locked_idx: Option<usize> = None;
             if let Some(lb) = self.tracker.locked_track_bbox() {
@@ -164,7 +226,7 @@ impl CameraVisionPipeline {
                     })
                     .map(|(i, _)| i);
             }
-            let mut remaining = 4usize;
+            let mut remaining = 8usize;
             if let Some(idx) = locked_idx {
                 flags[idx] = true;
                 remaining = remaining.saturating_sub(1);
@@ -189,11 +251,21 @@ impl CameraVisionPipeline {
             vec![true; dets.len()]
         };
 
+        let mut verified_dets = Vec::with_capacity(dets.len());
         let mut sharpness_vals = Vec::with_capacity(dets.len());
 
-        for (idx, det) in dets.iter_mut().enumerate() {
+        for (idx, mut det) in dets.into_iter().enumerate() {
             if det.keypoints.is_empty() && pose_budget[idx] {
                 det.keypoints = self.engine.estimate_pose(bgra, width, height, &det.bbox);
+            }
+
+            if neural_pose_gate {
+                let (is_human, adj_conf) =
+                    evaluate_human_pose(det.confidence, &det.bbox, &det.keypoints);
+                if !is_human {
+                    continue;
+                }
+                det.confidence = adj_conf;
             }
 
             if det.embedding.is_none() {
@@ -204,8 +276,10 @@ impl CameraVisionPipeline {
             }
 
             let sharp = compute_subject_face_sharpness(bgra, width, height, &det.bbox, &det.keypoints);
+            verified_dets.push(det);
             sharpness_vals.push(Some(sharp));
         }
+        let dets = verified_dets;
 
         // BoT-SORT association + overlap-frozen operator identity gate
         let mut snap = self
@@ -250,7 +324,13 @@ mod tests {
 
     #[test]
     fn vision_pipeline_end_to_end_lock_point_and_clear() {
-        let mut pipe = CameraVisionPipeline::new_default();
+        let empty_dir = std::env::temp_dir().join(format!(
+            "stagelock_pipeline_fallback_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&empty_dir);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut pipe = CameraVisionPipeline::new_with_models_dir(&empty_dir);
         assert_eq!(pipe.status().models.len(), 3);
 
         let w = 128_u32;
@@ -292,7 +372,7 @@ mod tests {
         assert_eq!(out3.tracking_state, TrackingState::Idle);
 
         // Click-to-track seeding on empty track list works seamlessly on real-camera frames without ONNX
-        let mut click_pipe = CameraVisionPipeline::new_default();
+        let mut click_pipe = CameraVisionPipeline::new_with_models_dir(&empty_dir);
         assert!(click_pipe.lock_at_point(0.25, 0.45).is_none());
         let seeded = click_pipe.process_frame(&frame, w, h, true, None);
         assert_eq!(seeded.tracking_state, TrackingState::Locked);
@@ -308,5 +388,63 @@ mod tests {
         let box_b = click_pipe.fallback_detector.click_target_bbox().unwrap();
         assert!(box_b.x > box_a.x, "fallback tracker must transfer to target B's region");
         click_pipe.clear_lock();
+        let _ = std::fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn evaluate_human_pose_rejects_objects_and_boosts_verified_people() {
+        let bbox = NormalizedRect {
+            x: 0.30,
+            y: 0.20,
+            width: 0.20,
+            height: 0.55,
+        };
+        let kp = |x: f32, y: f32, score: f32| Keypoint2D { x, y, score };
+
+        // Empty keypoints pass through unchanged
+        assert_eq!(evaluate_human_pose(0.42, &bbox, &[]), (true, 0.42));
+
+        // Borderline object (conf 0.42, weak keypoints) -> rejected
+        let weak_kps = vec![
+            kp(0.40, 0.28, 0.22),
+            kp(0.39, 0.26, 0.18),
+            kp(0.41, 0.26, 0.15),
+        ];
+        assert!(!evaluate_human_pose(0.42, &bbox, &weak_kps).0);
+
+        // Mid-confidence human-shaped object (conf 0.65, only 2 valid keypoints) -> rejected
+        let two_kps = vec![
+            kp(0.40, 0.28, 0.60),
+            kp(0.42, 0.35, 0.55),
+            kp(0.0, 0.0, 0.10), // outside bbox / low score
+        ];
+        assert!(!evaluate_human_pose(0.65, &bbox, &two_kps).0);
+
+        // Real seated/partially occluded person (conf 0.46, 5 confident head/shoulder/torso kps) -> accepted & boosted
+        let seated_person = vec![
+            kp(0.40, 0.28, 0.80), // nose
+            kp(0.39, 0.26, 0.78), // l_eye
+            kp(0.41, 0.26, 0.78), // r_eye
+            kp(0.37, 0.27, 0.55), // l_ear
+            kp(0.43, 0.27, 0.55), // r_ear
+            kp(0.34, 0.38, 0.82), // l_shoulder
+            kp(0.46, 0.38, 0.82), // r_shoulder
+        ];
+        let (ok, boosted) = evaluate_human_pose(0.46, &bbox, &seated_person);
+        assert!(ok);
+        assert!((boosted - 0.54).abs() < 1e-4);
+
+        // High-confidence silhouette back-view (conf 0.88, 0 confident keypoints) -> accepted
+        assert!(evaluate_human_pose(0.88, &bbox, &weak_kps).0);
+        // High-confidence (0.80) with 0 confident keypoints -> rejected (likely large bench/object)
+        assert!(!evaluate_human_pose(0.80, &bbox, &weak_kps).0);
+
+        // Collapsed degenerate keypoints all stacked at one pixel -> rejected
+        let collapsed = vec![kp(0.40, 0.40, 0.90); 7];
+        assert!(!evaluate_human_pose(0.46, &bbox, &collapsed).0);
+
+        // Keypoints belonging to an adjacent person far outside the candidate bbox -> rejected (e.g., skis box)
+        let outside = vec![kp(0.40, 0.01, 0.95), kp(0.41, 0.02, 0.95), kp(0.39, 0.03, 0.95), kp(0.42, 0.04, 0.95)];
+        assert!(!evaluate_human_pose(0.51, &bbox, &outside).0);
     }
 }
