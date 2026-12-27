@@ -27,6 +27,8 @@ pub struct SmoothMotionController {
     zoom: AxisState,
     /// Estimated normalized optical zoom level `[0.0 wide .. 1.0 full tele]`
     estimated_zoom_level: f32,
+    /// Remaining duration for gentle post-switch transition damping (prevents slew overshoot)
+    transition_damping_s: f32,
     calibration: CameraCalibration,
 }
 
@@ -40,6 +42,7 @@ impl SmoothMotionController {
             tilt: AxisState::default(),
             zoom: AxisState::default(),
             estimated_zoom_level: 0.25,
+            transition_damping_s: 0.0,
             calibration,
         }
     }
@@ -59,6 +62,19 @@ impl SmoothMotionController {
         self.pan = AxisState::default();
         self.tilt = AxisState::default();
         self.zoom = AxisState::default();
+        self.transition_damping_s = 0.0;
+    }
+
+    /// Clear stale One-Euro error velocity on target switches while preserving current motor
+    /// velocity for a smooth, overshoot-free transition slew.
+    pub fn notify_target_switched(&mut self) {
+        self.filter_x.reset();
+        self.filter_y.reset();
+        self.filter_z.reset();
+        self.pan.accel = 0.0;
+        self.tilt.accel = 0.0;
+        self.zoom.accel = 0.0;
+        self.transition_damping_s = 1.2;
     }
 
     pub fn estimated_zoom_level(&self) -> f32 {
@@ -124,19 +140,23 @@ impl SmoothMotionController {
         }
         .clamp(0.05, 0.45);
 
-        // Velocity feed-forward ONLY assists deliberate walking (past 0.08 deadband) when error
-        // is actively growing, scaled down for telephoto magnification.
+        self.transition_damping_s = (self.transition_damping_s - dt).max(0.0);
+        let in_transition = self.transition_damping_s > 0.0;
+        let transition_scale = if in_transition { 0.82 } else { 1.0 };
+
+        // Velocity feed-forward ONLY assists deliberate walking (past 0.08 deadband) when NOT in
+        // a target-switch transition and error is actively growing, scaled down for telephoto.
         let latency_s = (self.calibration.latency_ms / 1000.0).clamp(0.05, 0.50);
-        let lead_s = (latency_s * 0.55).clamp(0.05, 0.20);
+        let lead_s = (latency_s * 0.85).clamp(0.10, 0.25);
         let vx = self.filter_x.velocity();
         let vy = self.filter_y.velocity();
         let vz = self.filter_z.velocity();
-        let ff_pan = if vx.abs() > 0.08 && vx * ex > 0.0 {
+        let ff_pan = if !in_transition && vx.abs() > 0.08 && vx * ex > 0.0 {
             vx * (0.14 + latency_s * 0.25) * zoom_comp
         } else {
             0.0
         };
-        let ff_tilt = if vy.abs() > 0.08 && vy * ey > 0.0 {
+        let ff_tilt = if !in_transition && vy.abs() > 0.08 && vy * ey > 0.0 {
             vy * (0.10 + latency_s * 0.18) * zoom_comp
         } else {
             0.0
@@ -150,7 +170,7 @@ impl SmoothMotionController {
             eff_dz_x,
             1.45 * zoom_comp * self.calibration.pan_scale,
             0.14 * zoom_comp,
-            speed_cap * 0.90 * vel_scale,
+            speed_cap * 0.90 * vel_scale * transition_scale,
             2.0 * tally_scale * accel_scale,
             9.0 * tally_scale * accel_scale,
             lead_s,
@@ -166,7 +186,7 @@ impl SmoothMotionController {
             eff_dz_y,
             1.15 * zoom_comp * self.calibration.tilt_scale,
             0.12 * zoom_comp,
-            speed_cap * 0.72 * vel_scale,
+            speed_cap * 0.72 * vel_scale * transition_scale,
             1.6 * tally_scale * accel_scale,
             7.5 * tally_scale * accel_scale,
             lead_s,
@@ -234,7 +254,7 @@ fn step_axis(
     feed_forward: f32,
     outer_dz: f32,
     kp: f32,
-    kd: f32,
+    _kd: f32,
     max_vel: f32,
     max_accel: f32,
     max_jerk: f32,
@@ -242,15 +262,18 @@ fn step_axis(
     min_effective_speed: f32,
     dt: f32,
 ) -> f32 {
-    // Stage 2: Nested Dead-Zone Hysteresis + Smith-predictor lead-braking
+    // Stage 2: Nested Dead-Zone Hysteresis + kinematic Smith-predictor lead-braking
     let inner_settle = outer_dz * 0.45;
+    let closing = err * smooth_derr < 0.0;
+    let brake_time = axis.velocity.abs() / (max_accel * 2.2).max(0.5) * 0.5;
+    let eff_lead_s = lead_s + brake_time;
+    let predicted_err = if closing {
+        err + smooth_derr * eff_lead_s
+    } else {
+        err
+    };
+
     if axis.engaged {
-        let closing = err * smooth_derr < 0.0;
-        let predicted_err = if closing {
-            err + smooth_derr * lead_s
-        } else {
-            err
-        };
         if err.abs() <= inner_settle
             || (closing && (predicted_err * err <= 0.0 || predicted_err.abs() <= inner_settle))
         {
@@ -263,9 +286,21 @@ fn step_axis(
     let desired_vel = if !axis.engaged {
         0.0
     } else {
-        // Gentle proportional drive right down to inner_settle with smooth One-Euro derivative damping
-        let shaped = (err.abs() * 0.55 + (err.abs() - inner_settle).max(0.0) * 0.45) * err.signum();
-        let raw = shaped * kp + smooth_derr * kd + feed_forward;
+        // Continuous approach tapering: drive with latency-predicted error while closing so
+        // velocity feathers smoothly down to 0 before reaching target instead of overshooting.
+        let eff_err = if closing {
+            if predicted_err * err <= 0.0 {
+                0.0
+            } else {
+                predicted_err
+            }
+        } else {
+            err
+        };
+        let shaped = (eff_err.abs() * 0.60 + (eff_err.abs() - inner_settle).max(0.0) * 0.40)
+            * eff_err.signum();
+        // Avoid double-damping since predicted_err already tapers the closing approach
+        let raw = shaped * kp + feed_forward;
         raw.clamp(-max_vel, max_vel)
     };
 
@@ -402,5 +437,22 @@ mod tests {
             peak_close < peak_full * 0.55,
             "Close-Up peak pan ({peak_close:.3}) should be <55% of Full-Height ({peak_full:.3})"
         );
+    }
+
+    #[test]
+    fn notify_target_switched_clears_stale_velocity_spike() {
+        let mut ctrl = SmoothMotionController::new(CameraCalibration::default());
+        let cfg = FramingConfig::default();
+
+        // Settle on Subject A at center
+        for _ in 0..10 {
+            ctrl.update_locked(&err(0.0, 0.0, 0.0), &cfg, TallyState::Off, 0.033);
+        }
+        // Switch instantaneously to Subject B (+0.40 right)
+        ctrl.notify_target_switched();
+        assert_eq!(ctrl.subject_vx(), 0.0);
+        let cmd = ctrl.update_locked(&err(0.40, 0.0, 0.0), &cfg, TallyState::Off, 0.033);
+        assert_eq!(ctrl.subject_vx(), 0.0, "first frame after target switch must have zero phantom velocity");
+        assert!(cmd.pan.abs() < 0.15, "first frame after target switch must feather smoothly, got {:.3}", cmd.pan);
     }
 }

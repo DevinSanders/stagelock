@@ -29,6 +29,7 @@ pub struct CameraTrackingController {
     autofocus: AutoFocusController,
     manual_override_hold_s: f32,
     was_moving: bool,
+    last_locked_track_id: Option<u64>,
 }
 
 impl CameraTrackingController {
@@ -39,6 +40,7 @@ impl CameraTrackingController {
             autofocus: AutoFocusController::new(),
             manual_override_hold_s: 0.0,
             was_moving: false,
+            last_locked_track_id: None,
         }
     }
 
@@ -56,6 +58,7 @@ impl CameraTrackingController {
         self.manual_override_hold_s = hold_seconds.max(0.5);
         self.motion.reset();
         self.was_moving = false;
+        self.last_locked_track_id = None;
     }
 
     /// Execute one closed-loop control tick (`dt` typically ~0.033s at 30 Hz).
@@ -84,6 +87,7 @@ impl CameraTrackingController {
         }
 
         if !config.auto_track_enabled {
+            self.last_locked_track_id = None;
             let vel = if self.was_moving {
                 self.motion.decelerate_to_stop(dt)
             } else {
@@ -105,6 +109,13 @@ impl CameraTrackingController {
 
         let (vel, anchor, deadzone, subject_locked) = match (tracking_state, locked_subject) {
             (TrackingState::Locked, Some(subject)) => {
+                // Switching targets (or acquiring a fresh lock) must clear stale One-Euro error
+                // velocity and engage gentle transition damping to eliminate slew overshoot.
+                if self.last_locked_track_id != Some(subject.track_id) {
+                    self.motion.notify_target_switched();
+                    self.framing.reset();
+                    self.last_locked_track_id = Some(subject.track_id);
+                }
                 let svx = self.motion.subject_vx();
                 let ferr = self.framing.compute(subject, config, svx, dt);
                 let vel = self.motion.update_locked(&ferr, config, tally, dt);
@@ -112,6 +123,9 @@ impl CameraTrackingController {
             }
             // OccludedHold or Searching: smoothly feather to a stop without swinging wildly
             _ => {
+                if tracking_state == TrackingState::Idle {
+                    self.last_locked_track_id = None;
+                }
                 let vel = self.motion.decelerate_to_stop(dt);
                 let anchor = self.framing.current_anchor(config.preset);
                 (vel, anchor, make_deadzone(anchor, config), false)
@@ -544,5 +558,103 @@ mod tests {
             assert_eq!(out.ptz_velocity.zoom, 0.0, "Waist-Up hip flicker/rotation must emit 0.0 zoom");
             assert_eq!(out.ptz_velocity.tilt, 0.0, "Waist-Up nodding must emit 0.0 tilt");
         }
+    }
+
+    #[test]
+    fn switching_subjects_across_frame_glides_cleanly_without_overshoot() {
+        let dt = 1.0 / 30.0;
+        let run_preset_switch = |preset: FramingPreset, cam_zoom: f32| {
+            let mut q: VecDeque<PtzVelocity> = VecDeque::from(vec![PtzVelocity::default(); 7]);
+            let mut cam_pan = 0.0_f32;
+            let mut ctrl = CameraTrackingController::new(CameraCalibration {
+                latency_ms: 233.0,
+                ..CameraCalibration::default()
+            });
+            let mut cfg = FramingConfig::default();
+            cfg.auto_track_enabled = true;
+            cfg.preset = preset;
+            cfg.rule_of_thirds = RuleOfThirds::Center;
+
+            let make_subj = |track_id: u64, world_x: f32, pan: f32| {
+                let sx = 0.5 + (world_x - pan) * cam_zoom;
+                let eye_y = if preset == FramingPreset::CloseUp { 0.333 } else { 0.26 };
+                let sh_dy = if preset == FramingPreset::CloseUp { 0.355 } else { 0.215 };
+                let sh_half = if preset == FramingPreset::CloseUp { 0.178 } else { 0.107 };
+                let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+                kps[1] = Keypoint2D { x: sx - 0.02, y: eye_y, score: 0.96 };
+                kps[2] = Keypoint2D { x: sx + 0.02, y: eye_y, score: 0.96 };
+                kps[5] = Keypoint2D { x: sx - sh_half, y: eye_y + sh_dy, score: 0.95 };
+                kps[6] = Keypoint2D { x: sx + sh_half, y: eye_y + sh_dy, score: 0.95 };
+                DetectedSubject {
+                    track_id,
+                    bbox: NormalizedRect {
+                        x: (sx - sh_half * 1.2).clamp(0.0, 1.0),
+                        y: 0.05,
+                        width: (sh_half * 2.4).clamp(0.08, 0.95),
+                        height: 0.92,
+                    },
+                    confidence: 0.96,
+                    is_locked: true,
+                    identity_similarity: Some(0.95),
+                    keypoints: kps,
+                    face_sharpness: Some(0.9),
+                }
+            };
+
+            // Lock on Subject #1 centered at x = 0.50 for 30 frames
+            for _ in 0..30 {
+                let s1 = make_subj(1, 0.0, cam_pan);
+                let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s1), 0.9, TallyState::Off, dt);
+                q.push_back(out.ptz_velocity);
+                let active = q.pop_front().unwrap_or_default();
+                cam_pan += active.pan * 0.45 * dt;
+            }
+
+            // Switch to Subject #2 far right (+0.38 frame-widths), then Subject #3 far left (-0.36)
+            for (tid, target_offset, dir_sign) in [(2_u64, 0.38_f32, 1.0_f32), (3_u64, -0.36_f32, -1.0_f32)] {
+                let target_world_x = cam_pan + target_offset / cam_zoom;
+                let mut max_overshoot = 0.0_f32;
+                let mut prev_sign = 0_i8;
+                let mut reversals = 0_u32;
+                let mut last_pan = 0.0_f32;
+
+                for f in 0..160 {
+                    let s = make_subj(tid, target_world_x, cam_pan);
+                    let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
+                    if f == 0 {
+                        assert!(
+                            out.ptz_velocity.pan.abs() < 0.20,
+                            "{preset:?} switch to #{tid} had phantom spike: {:.3}",
+                            out.ptz_velocity.pan
+                        );
+                    }
+                    let p = out.ptz_velocity.pan;
+                    let sign = if p > 0.02 { 1 } else if p < -0.02 { -1 } else { 0 };
+                    if sign != 0 {
+                        if prev_sign != 0 && sign != prev_sign {
+                            reversals += 1;
+                        }
+                        prev_sign = sign;
+                    }
+                    q.push_back(out.ptz_velocity);
+                    let active = q.pop_front().unwrap_or_default();
+                    cam_pan += active.pan * 0.45 * dt;
+                    let err_x = (s.keypoints[1].x + s.keypoints[2].x) * 0.5 - 0.5;
+                    if err_x * dir_sign < 0.0 {
+                        max_overshoot = max_overshoot.max((err_x * dir_sign).abs());
+                    }
+                    last_pan = p;
+                }
+                assert!(
+                    max_overshoot < 0.035,
+                    "{preset:?} switch to #{tid} overshot by {max_overshoot:.4}"
+                );
+                assert_eq!(reversals, 0, "{preset:?} switch to #{tid} reversed {reversals} times");
+                assert_eq!(last_pan, 0.0, "{preset:?} switch to #{tid} did not settle to 0.0 pan");
+            }
+        };
+
+        run_preset_switch(FramingPreset::WaistUp, 1.95);
+        run_preset_switch(FramingPreset::CloseUp, 3.20);
     }
 }
