@@ -270,19 +270,20 @@ impl TrackingSupervisor {
 
         let protocol = driver.protocol_name().to_string();
         // Tune base response & latency profile by protocol transport + measured command RTT
+        // (includes realistic video-capture, AI inference, network, and PTZ motor inertia delay).
         let (pan_scale, tilt_scale, zoom_scale, base_latency_ms, min_speed) = match protocol.as_str() {
-            "visca_ip_raw_tcp" | "visca_ip_sony" | "visca_ip_raw_udp" => (0.95, 0.90, 0.90, 150.0, 0.04),
-            "ndi_ptz" => (1.00, 0.95, 0.95, 130.0, 0.03),
-            "onvif" => (0.85, 0.80, 0.85, 220.0, 0.05),
-            "canon_xc" | "panasonic_aw" => (0.92, 0.88, 0.90, 170.0, 0.03),
-            _ => (1.0, 1.0, 1.0, 160.0, 0.03),
+            "visca_ip_raw_tcp" | "visca_ip_sony" | "visca_ip_raw_udp" => (0.85, 0.80, 0.85, 300.0, 0.04),
+            "ndi_ptz" => (0.95, 0.90, 0.90, 260.0, 0.03),
+            "onvif" => (0.80, 0.75, 0.80, 360.0, 0.05),
+            "canon_xc" | "panasonic_aw" => (0.88, 0.82, 0.85, 310.0, 0.03),
+            _ => (0.90, 0.85, 0.90, 300.0, 0.03),
         };
 
         let calibration = CameraCalibration {
             pan_scale,
             tilt_scale,
             zoom_scale,
-            latency_ms: (base_latency_ms + cmd_rtt_ms).clamp(80.0, 450.0),
+            latency_ms: (base_latency_ms + cmd_rtt_ms).clamp(80.0, 700.0),
             min_effective_speed: min_speed,
         };
 

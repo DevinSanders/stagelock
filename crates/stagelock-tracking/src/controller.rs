@@ -252,7 +252,7 @@ mod tests {
         let speaker_world_x = 0.28; // stepped to the right of stage
         let mut max_overshoot_left = 0.0_f32;
 
-        for frame in 0..180 {
+        for frame in 0..360 {
             let subj = cam.observe_speaker(speaker_world_x, 0.0, 0.48);
             let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&subj), 0.88, TallyState::Off, dt);
             cam.step(out.ptz_velocity, dt);
@@ -515,7 +515,7 @@ mod tests {
         };
 
         let mut last_out = None;
-        for _ in 0..180 {
+        for _ in 0..260 {
             let s = make_cu_subj(cam_pan, 0.333, 0.178, None);
             let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
             let p = out.ptz_velocity.pan;
@@ -618,7 +618,7 @@ mod tests {
                 let mut reversals = 0_u32;
                 let mut last_pan = 0.0_f32;
 
-                for f in 0..160 {
+                for f in 0..260 {
                     let s = make_subj(tid, target_world_x, cam_pan);
                     let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
                     if f == 0 {
@@ -656,5 +656,110 @@ mod tests {
 
         run_preset_switch(FramingPreset::WaistUp, 1.95);
         run_preset_switch(FramingPreset::CloseUp, 3.20);
+    }
+
+    #[test]
+    fn fast_visca_camera_with_400ms_video_delay_never_overshoots() {
+        // Real-world worst-case: fast VISCA PTZ head (1.20 frame-widths/sec at 1x -> 3.84/s at 3.2x!)
+        // with 400ms (12-frame @ 30fps) delay before camera movement appears in the video stream.
+        let dt = 1.0 / 30.0;
+        let run_fast_visca = |preset: FramingPreset, cam_zoom: f32| {
+            let mut q: VecDeque<PtzVelocity> = VecDeque::from(vec![PtzVelocity::default(); 12]);
+            let mut cam_pan = 0.0_f32;
+            let mut ctrl = CameraTrackingController::new(CameraCalibration {
+                pan_scale: 0.85,
+                tilt_scale: 0.80,
+                zoom_scale: 0.85,
+                latency_ms: 400.0,
+                min_effective_speed: 0.04,
+            });
+            let mut cfg = FramingConfig::default();
+            cfg.auto_track_enabled = true;
+            cfg.preset = preset;
+            cfg.rule_of_thirds = RuleOfThirds::Center;
+
+            let make_subj = |track_id: u64, world_x: f32, pan: f32| {
+                let sx = 0.5 + (world_x - pan) * cam_zoom;
+                let (eye_y, sh_dy, sh_half) = match preset {
+                    FramingPreset::FullHeight => (0.17, 0.11, 0.055),
+                    FramingPreset::WaistUp => (0.26, 0.215, 0.107),
+                    FramingPreset::CloseUp => (0.333, 0.355, 0.178),
+                };
+                let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+                kps[1] = Keypoint2D { x: sx - 0.018, y: eye_y, score: 0.96 };
+                kps[2] = Keypoint2D { x: sx + 0.018, y: eye_y, score: 0.96 };
+                kps[5] = Keypoint2D { x: sx - sh_half, y: eye_y + sh_dy, score: 0.95 };
+                kps[6] = Keypoint2D { x: sx + sh_half, y: eye_y + sh_dy, score: 0.95 };
+                DetectedSubject {
+                    track_id,
+                    bbox: NormalizedRect {
+                        x: (sx - sh_half * 1.2).clamp(0.0, 1.0),
+                        y: 0.05,
+                        width: (sh_half * 2.4).clamp(0.08, 0.95),
+                        height: 0.90,
+                    },
+                    confidence: 0.96,
+                    is_locked: true,
+                    identity_similarity: Some(0.95),
+                    keypoints: kps,
+                    face_sharpness: Some(0.9),
+                }
+            };
+
+            // Lock on Subject #1 centered for 30 frames
+            for _ in 0..30 {
+                let s1 = make_subj(1, 0.0, cam_pan);
+                let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s1), 0.9, TallyState::Off, dt);
+                q.push_back(out.ptz_velocity);
+                let active = q.pop_front().unwrap_or_default();
+                cam_pan += active.pan * 1.20 * dt;
+            }
+
+            // Switch across +0.36 right, then -0.34 left
+            for (tid, target_offset, dir_sign) in [(2_u64, 0.36_f32, 1.0_f32), (3_u64, -0.34_f32, -1.0_f32)] {
+                let target_world_x = cam_pan + target_offset / cam_zoom;
+                let mut max_overshoot = 0.0_f32;
+                let mut prev_sign = 0_i8;
+                let mut reversals = 0_u32;
+                let mut last_pan = 0.0_f32;
+
+                for _ in 0..220 {
+                    let s = make_subj(tid, target_world_x, cam_pan);
+                    let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
+                    let p = out.ptz_velocity.pan;
+                    let sign = if p > 0.02 { 1 } else if p < -0.02 { -1 } else { 0 };
+                    if sign != 0 {
+                        if prev_sign != 0 && sign != prev_sign {
+                            reversals += 1;
+                        }
+                        prev_sign = sign;
+                    }
+                    q.push_back(out.ptz_velocity);
+                    let active = q.pop_front().unwrap_or_default();
+                    cam_pan += active.pan * 1.20 * dt;
+                    let err_x = (s.keypoints[1].x + s.keypoints[2].x) * 0.5 - 0.5;
+                    if err_x * dir_sign < 0.0 {
+                        max_overshoot = max_overshoot.max((err_x * dir_sign).abs());
+                    }
+                    last_pan = p;
+                }
+                assert!(
+                    max_overshoot < 0.04,
+                    "400ms fast VISCA {preset:?} switch to #{tid} overshot by {max_overshoot:.4}"
+                );
+                assert_eq!(
+                    reversals, 0,
+                    "400ms fast VISCA {preset:?} switch to #{tid} reversed {reversals} times"
+                );
+                assert_eq!(
+                    last_pan, 0.0,
+                    "400ms fast VISCA {preset:?} switch to #{tid} did not settle to 0.0 pan"
+                );
+            }
+        };
+
+        run_fast_visca(FramingPreset::FullHeight, 1.00);
+        run_fast_visca(FramingPreset::WaistUp, 1.95);
+        run_fast_visca(FramingPreset::CloseUp, 3.20);
     }
 }

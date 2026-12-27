@@ -363,7 +363,7 @@ pub struct CameraCalibration {
 }
 
 fn default_calibration_latency_ms() -> f32 {
-    180.0
+    320.0
 }
 fn default_min_effective_speed() -> f32 {
     0.03

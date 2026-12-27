@@ -5,17 +5,36 @@
 //! 4. S-Curve Acceleration & Jerk Limiting (human fluid-head feathering)
 //! 5. Decoupled Slow Zoom + Per-Camera Speed Calibration Mapping
 
+use std::collections::VecDeque;
+
 pub use stagelock_core::CameraCalibration;
 use stagelock_core::{FramingConfig, FramingPreset, PtzVelocity, TallyState};
 
 use crate::framing::FramingError;
 use crate::one_euro::OneEuroFilter;
 
+/// Conservative physical plant rates used by the rolling command-history Smith Predictor to
+/// estimate unseen camera motion still in flight across video-capture + AI + PTZ delay.
+const PLANT_PAN_RATE: f32 = 0.75; // frame-widths/sec at 1x wide zoom
+const PLANT_TILT_RATE: f32 = 0.60; // frame-heights/sec at 1x wide zoom
+const PLANT_ZOOM_RATE: f32 = 0.55; // log-scale/sec
+
+#[derive(Debug, Clone, Copy)]
+struct InFlightCmd {
+    dt: f32,
+    pan: f32,
+    tilt: f32,
+    zoom: f32,
+    visual_mag: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AxisState {
     engaged: bool,
     velocity: f32,
     accel: f32,
+    last_dir: i8,
+    reverse_hold_s: f32,
 }
 
 pub struct SmoothMotionController {
@@ -29,20 +48,25 @@ pub struct SmoothMotionController {
     estimated_zoom_level: f32,
     /// Remaining duration for gentle post-switch transition damping (prevents slew overshoot)
     transition_damping_s: f32,
+    /// Rolling buffer of recently issued PTZ commands still unseen in the delayed video stream
+    in_flight: VecDeque<InFlightCmd>,
+    in_flight_duration_s: f32,
     calibration: CameraCalibration,
 }
 
 impl SmoothMotionController {
     pub fn new(calibration: CameraCalibration) -> Self {
         Self {
-            filter_x: OneEuroFilter::new(0.75, 2.0, 1.0),
-            filter_y: OneEuroFilter::new(0.65, 1.6, 1.0),
-            filter_z: OneEuroFilter::new(0.35, 0.8, 1.0),
+            filter_x: OneEuroFilter::new(0.65, 1.6, 1.0),
+            filter_y: OneEuroFilter::new(0.55, 1.3, 1.0),
+            filter_z: OneEuroFilter::new(0.30, 0.6, 1.0),
             pan: AxisState::default(),
             tilt: AxisState::default(),
             zoom: AxisState::default(),
             estimated_zoom_level: 0.25,
             transition_damping_s: 0.0,
+            in_flight: VecDeque::new(),
+            in_flight_duration_s: 0.0,
             calibration,
         }
     }
@@ -63,10 +87,12 @@ impl SmoothMotionController {
         self.tilt = AxisState::default();
         self.zoom = AxisState::default();
         self.transition_damping_s = 0.0;
+        self.in_flight.clear();
+        self.in_flight_duration_s = 0.0;
     }
 
     /// Clear stale One-Euro error velocity on target switches while preserving current motor
-    /// velocity for a smooth, overshoot-free transition slew.
+    /// velocity and in-flight command history so already-sent moves are still accounted for.
     pub fn notify_target_switched(&mut self) {
         self.filter_x.reset();
         self.filter_y.reset();
@@ -74,7 +100,49 @@ impl SmoothMotionController {
         self.pan.accel = 0.0;
         self.tilt.accel = 0.0;
         self.zoom.accel = 0.0;
-        self.transition_damping_s = 1.2;
+        self.pan.reverse_hold_s = 0.0;
+        self.tilt.reverse_hold_s = 0.0;
+        self.zoom.reverse_hold_s = 0.0;
+        self.transition_damping_s = 1.5;
+    }
+
+    fn effective_delay_s(&self) -> f32 {
+        (self.calibration.latency_ms / 1000.0).max(0.28).clamp(0.28, 0.70)
+    }
+
+    fn prune_and_push_in_flight(&mut self, cmd: InFlightCmd) {
+        let delay_s = self.effective_delay_s();
+        self.in_flight.push_back(cmd);
+        self.in_flight_duration_s += cmd.dt;
+        while self.in_flight_duration_s > delay_s {
+            if let Some(old) = self.in_flight.pop_front() {
+                self.in_flight_duration_s = (self.in_flight_duration_s - old.dt).max(0.0);
+            } else {
+                self.in_flight_duration_s = 0.0;
+                break;
+            }
+        }
+    }
+
+    fn in_flight_displacement(&mut self) -> (f32, f32, f32) {
+        let delay_s = self.effective_delay_s();
+        while self.in_flight_duration_s > delay_s {
+            if let Some(old) = self.in_flight.pop_front() {
+                self.in_flight_duration_s = (self.in_flight_duration_s - old.dt).max(0.0);
+            } else {
+                self.in_flight_duration_s = 0.0;
+                break;
+            }
+        }
+        let mut dx = 0.0_f32;
+        let mut dy = 0.0_f32;
+        let mut dz = 0.0_f32;
+        for c in &self.in_flight {
+            dx += c.pan * c.dt * PLANT_PAN_RATE * c.visual_mag;
+            dy += c.tilt * c.dt * PLANT_TILT_RATE * c.visual_mag;
+            dz += c.zoom * c.dt * PLANT_ZOOM_RATE;
+        }
+        (dx, dy, dz)
     }
 
     pub fn estimated_zoom_level(&self) -> f32 {
@@ -142,80 +210,105 @@ impl SmoothMotionController {
 
         self.transition_damping_s = (self.transition_damping_s - dt).max(0.0);
         let in_transition = self.transition_damping_s > 0.0;
-        let transition_scale = if in_transition { 0.82 } else { 1.0 };
+        let transition_scale = if in_transition { 0.72 } else { 1.0 };
 
-        // Velocity feed-forward ONLY assists deliberate walking (past 0.08 deadband) when NOT in
-        // a target-switch transition and error is actively growing, scaled down for telephoto.
-        let latency_s = (self.calibration.latency_ms / 1000.0).clamp(0.05, 0.50);
-        let lead_s = (latency_s * 0.85).clamp(0.10, 0.25);
+        // True Command-History Smith Predictor: subtract unseen motion from PTZ commands already
+        // in flight during the video-capture + AI + VISCA pipeline delay. Clamped at 0 so we
+        // feather/stop early without prematurely commanding a reverse kick before video confirms.
+        let delay_s = self.effective_delay_s();
+        let (inflight_dx, inflight_dy, inflight_dz) = self.in_flight_displacement();
+        let smith_err = |err: f32, inflight: f32| -> f32 {
+            let pred = err - inflight;
+            if pred * err <= 0.0 {
+                0.0
+            } else {
+                pred
+            }
+        };
+        let sx = smith_err(ex, inflight_dx);
+        let sy = smith_err(ey, inflight_dy);
+        let sz = smith_err(ez, inflight_dz);
+
+        let lead_s = (delay_s * 0.40).clamp(0.08, 0.18);
+        let reverse_hold_window = (delay_s * 0.85).clamp(0.22, 0.45);
         let vx = self.filter_x.velocity();
         let vy = self.filter_y.velocity();
         let vz = self.filter_z.velocity();
-        let ff_pan = if !in_transition && vx.abs() > 0.08 && vx * ex > 0.0 {
-            vx * (0.14 + latency_s * 0.25) * zoom_comp
+
+        // Gentle walking feed-forward only when NOT switching targets and motion is sustained
+        let ff_pan = if !in_transition && vx.abs() > 0.12 && vx * sx > 0.0 {
+            vx * 0.08 * zoom_comp
         } else {
             0.0
         };
-        let ff_tilt = if !in_transition && vy.abs() > 0.08 && vy * ey > 0.0 {
-            vy * (0.10 + latency_s * 0.18) * zoom_comp
+        let ff_tilt = if !in_transition && vy.abs() > 0.12 && vy * sy > 0.0 {
+            vy * 0.06 * zoom_comp
         } else {
             0.0
         };
 
         let pan_cmd = step_axis(
             &mut self.pan,
-            ex,
+            sx,
             vx,
             ff_pan,
             eff_dz_x,
-            1.45 * zoom_comp * self.calibration.pan_scale,
-            0.14 * zoom_comp,
-            speed_cap * 0.90 * vel_scale * transition_scale,
-            2.0 * tally_scale * accel_scale,
-            9.0 * tally_scale * accel_scale,
+            0.85 * zoom_comp * self.calibration.pan_scale,
+            speed_cap * 0.52 * vel_scale * transition_scale,
+            1.1 * tally_scale * accel_scale,
+            5.0 * tally_scale * accel_scale,
             lead_s,
+            reverse_hold_window,
             self.calibration.min_effective_speed,
             dt,
         );
 
         let tilt_cmd = step_axis(
             &mut self.tilt,
-            ey,
+            sy,
             vy,
             ff_tilt,
             eff_dz_y,
-            1.15 * zoom_comp * self.calibration.tilt_scale,
-            0.12 * zoom_comp,
-            speed_cap * 0.72 * vel_scale * transition_scale,
-            1.6 * tally_scale * accel_scale,
-            7.5 * tally_scale * accel_scale,
+            0.70 * zoom_comp * self.calibration.tilt_scale,
+            speed_cap * 0.42 * vel_scale * transition_scale,
+            0.9 * tally_scale * accel_scale,
+            4.2 * tally_scale * accel_scale,
             lead_s,
+            reverse_hold_window,
             self.calibration.min_effective_speed,
             dt,
         );
 
         // Decoupled slow optical zoom with wider tight-shot dead-zone; damp while pan/tilt slews
         // so zoom doesn't fight horizontal/vertical centering.
-        let zoom_slew_damp = if pan_cmd.abs() > 0.10 || tilt_cmd.abs() > 0.10 {
+        let zoom_slew_damp = if pan_cmd.abs() > 0.08 || tilt_cmd.abs() > 0.08 {
             0.55
         } else {
             1.0
         };
         let zoom_cmd = step_axis(
             &mut self.zoom,
-            ez,
+            sz,
             vz,
             0.0,
             eff_dz_z,
-            0.70 * self.calibration.zoom_scale,
-            0.06,
-            (speed_cap * 0.55).min(0.45) * zoom_slew_damp,
-            0.85 * tally_scale,
-            3.5 * tally_scale,
+            0.48 * self.calibration.zoom_scale,
+            (speed_cap * 0.40).min(0.28) * zoom_slew_damp,
+            0.60 * tally_scale,
+            2.5 * tally_scale,
             lead_s,
+            reverse_hold_window,
             0.04,
             dt,
         );
+
+        self.prune_and_push_in_flight(InFlightCmd {
+            dt,
+            pan: pan_cmd,
+            tilt: tilt_cmd,
+            zoom: zoom_cmd,
+            visual_mag,
+        });
 
         // Keep estimated zoom level aligned with measured magnification for UI/diagnostics
         self.estimated_zoom_level = ((visual_mag - 1.0) / 3.0).clamp(0.0, 1.0);
@@ -234,15 +327,24 @@ impl SmoothMotionController {
         self.tilt.engaged = false;
         self.zoom.engaged = false;
 
-        let p = s_curve_ramp(&mut self.pan, 0.0, 2.4, 12.0, dt);
-        let t = s_curve_ramp(&mut self.tilt, 0.0, 2.0, 10.0, dt);
-        let z = s_curve_ramp(&mut self.zoom, 0.0, 1.2, 6.0, dt);
+        let p = s_curve_ramp(&mut self.pan, 0.0, 2.0, 10.0, dt);
+        let t = s_curve_ramp(&mut self.tilt, 0.0, 1.8, 8.5, dt);
+        let z = s_curve_ramp(&mut self.zoom, 0.0, 1.0, 5.0, dt);
 
-        PtzVelocity {
+        let vel = PtzVelocity {
             pan: if p.abs() < 0.015 { 0.0 } else { p },
             tilt: if t.abs() < 0.015 { 0.0 } else { t },
             zoom: if z.abs() < 0.015 { 0.0 } else { z },
-        }
+        };
+        let visual_mag = (1.0 + self.estimated_zoom_level * 3.0).clamp(1.0, 4.0);
+        self.prune_and_push_in_flight(InFlightCmd {
+            dt,
+            pan: vel.pan,
+            tilt: vel.tilt,
+            zoom: vel.zoom,
+            visual_mag,
+        });
+        vel
     }
 }
 
@@ -254,14 +356,16 @@ fn step_axis(
     feed_forward: f32,
     outer_dz: f32,
     kp: f32,
-    _kd: f32,
     max_vel: f32,
     max_accel: f32,
     max_jerk: f32,
     lead_s: f32,
+    reverse_hold_window: f32,
     min_effective_speed: f32,
     dt: f32,
 ) -> f32 {
+    axis.reverse_hold_s = (axis.reverse_hold_s - dt).max(0.0);
+
     // Stage 2: Nested Dead-Zone Hysteresis + kinematic Smith-predictor lead-braking
     let inner_settle = outer_dz * 0.45;
     let closing = err * smooth_derr < 0.0;
@@ -278,9 +382,17 @@ fn step_axis(
             || (closing && (predicted_err * err <= 0.0 || predicted_err.abs() <= inner_settle))
         {
             axis.engaged = false;
+            if axis.last_dir != 0 {
+                axis.reverse_hold_s = reverse_hold_window;
+            }
         }
     } else if err.abs() > outer_dz {
-        axis.engaged = true;
+        let req_dir: i8 = if err > 0.0 { 1 } else { -1 };
+        let opposite_blocked = axis.reverse_hold_s > 0.0 && req_dir == -axis.last_dir;
+        if !opposite_blocked {
+            axis.engaged = true;
+            axis.last_dir = req_dir;
+        }
     }
 
     let desired_vel = if !axis.engaged {
@@ -299,7 +411,6 @@ fn step_axis(
         };
         let shaped = (eff_err.abs() * 0.60 + (eff_err.abs() - inner_settle).max(0.0) * 0.40)
             * eff_err.signum();
-        // Avoid double-damping since predicted_err already tapers the closing approach
         let raw = shaped * kp + feed_forward;
         raw.clamp(-max_vel, max_vel)
     };
@@ -407,6 +518,8 @@ mod tests {
             engaged: false,
             velocity: 0.35,
             accel: 0.2,
+            last_dir: 1,
+            reverse_hold_s: 0.0,
         };
         for _ in 0..30 {
             let v = s_curve_ramp(&mut axis, 0.0, 2.0, 9.0, 0.033);
@@ -454,5 +567,29 @@ mod tests {
         let cmd = ctrl.update_locked(&err(0.40, 0.0, 0.0), &cfg, TallyState::Off, 0.033);
         assert_eq!(ctrl.subject_vx(), 0.0, "first frame after target switch must have zero phantom velocity");
         assert!(cmd.pan.abs() < 0.15, "first frame after target switch must feather smoothly, got {:.3}", cmd.pan);
+    }
+
+    #[test]
+    fn smith_predictor_tapers_command_during_dead_time_before_video_moves() {
+        let mut ctrl = SmoothMotionController::new(CameraCalibration {
+            latency_ms: 400.0,
+            ..CameraCalibration::default()
+        });
+        let mut cfg = FramingConfig::default();
+        cfg.preset = FramingPreset::CloseUp;
+        let mut e = err(0.30, 0.0, 0.0);
+        e.subject_scale = 2.45; // Close-Up visual magnification ~3.2x
+
+        // Hold constant err = +0.30 (simulating frozen delayed video stream)
+        let mut peak = 0.0_f32;
+        let mut last = 0.0_f32;
+        for _ in 0..25 {
+            last = ctrl.update_locked(&e, &cfg, TallyState::Off, 0.033).pan;
+            peak = peak.max(last);
+        }
+        assert!(
+            last < peak * 0.90,
+            "Smith predictor must taper pan command while commands are in flight (peak={peak:.3}, last={last:.3})"
+        );
     }
 }
