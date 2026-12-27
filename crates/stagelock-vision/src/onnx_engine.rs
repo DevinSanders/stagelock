@@ -300,7 +300,7 @@ impl OnnxVisionEngine {
             // (zero overhead on solo or well-separated shots).
             let tile_rois = build_crowd_tile_rois(&all_candidates, width, height);
             for roi in &tile_rois {
-                let extra = self.run_detector_on_roi(bgra, width, height, roi, 0.32);
+                let extra = self.run_detector_on_roi(bgra, width, height, roi, 0.30);
                 all_candidates.extend(extra);
             }
 
@@ -381,13 +381,19 @@ impl OnnxVisionEngine {
                     let x2 = ((roi_x0 + local_x2) * inv_w).clamp(0.0, 1.0);
                     let y2 = ((roi_y0 + local_y2) * inv_h).clamp(0.0, 1.0);
                     if x2 > x1 + 0.015 && y2 > y1 + 0.030 {
+                        let bbox = NormalizedRect {
+                            x: x1,
+                            y: y1,
+                            width: x2 - x1,
+                            height: y2 - y1,
+                        };
+                        if (roi.width < 0.99 || roi.height < 0.99)
+                            && is_clipped_by_interior_tile_edge(&bbox, roi)
+                        {
+                            continue;
+                        }
                         candidates.push(RawDetection {
-                            bbox: NormalizedRect {
-                                x: x1,
-                                y: y1,
-                                width: x2 - x1,
-                                height: y2 - y1,
-                            },
+                            bbox,
                             confidence: score,
                             keypoints: Vec::new(),
                             embedding: None,
@@ -566,8 +572,29 @@ fn pad_roi(b: &NormalizedRect, pad_frac: f32) -> NormalizedRect {
     }
 }
 
+/// Returns `true` when a sub-tile detection is clipped against an interior tile seam (not the
+/// outer frame border), so half-sliced people on seams are dropped while the overlapping tile
+/// retains the full person.
+#[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
+pub(crate) fn is_clipped_by_interior_tile_edge(
+    det: &NormalizedRect,
+    roi: &NormalizedRect,
+) -> bool {
+    if roi.width >= 0.99 && roi.height >= 0.99 {
+        return false;
+    }
+    const EPS: f32 = 0.008;
+    let left_cut = roi.x > 0.01 && det.x <= roi.x + EPS;
+    let right_cut = (roi.x + roi.width) < 0.99 && (det.x + det.width) >= (roi.x + roi.width) - EPS;
+    let top_cut = roi.y > 0.01 && det.y <= roi.y + EPS;
+    let bottom_cut =
+        (roi.y + roi.height) < 0.99 && (det.y + det.height) >= (roi.y + roi.height) - EPS;
+    left_cut || right_cut || top_cut || bottom_cut
+}
+
 /// Identify up to 2 high-res tile ROIs for wide/fused group boxes or tight multi-person clusters
-/// (e.g., choir risers). Returns empty on solo or well-separated shots for zero overhead.
+/// (e.g., full-stage choir risers). Wide group ROIs (`width > 0.52`) are automatically split
+/// horizontally into 2 overlapping tiles. Returns empty on solo/duo shots for zero overhead.
 #[cfg_attr(not(any(feature = "onnx", test)), allow(dead_code))]
 pub(crate) fn build_crowd_tile_rois(
     dets: &[RawDetection],
@@ -590,7 +617,7 @@ pub(crate) fn build_crowd_tile_rois(
         }
     }
 
-    // 2. Tight clusters of >= 2 people in crowded scenes (>= 3 detections)
+    // 2. Tight clusters of >= 2 people in crowded scenes (>= 3 detections), ANY horizontal width
     if dets.len() >= 3 {
         let mut visited = vec![false; dets.len()];
         for i in 0..dets.len() {
@@ -622,10 +649,25 @@ pub(crate) fn build_crowd_tile_rois(
                 for &m in &members[1..] {
                     u = rect_union(&u, &dets[m].bbox);
                 }
-                if u.height <= 0.68 && u.width <= 0.80 {
+                if u.height <= 0.75 {
                     seeds.push(pad_roi(&u, 0.15));
                 }
             }
+        }
+    }
+
+    // 3. Dense crowd band fallback: when >= 4 small/medium people are on screen and no cluster
+    //    seed captured them, zoom into their padded bounding band.
+    if dets.len() >= 4 && seeds.is_empty() {
+        let mut heights: Vec<f32> = dets.iter().map(|d| d.bbox.height).collect();
+        heights.sort_by(|a, b| a.total_cmp(b));
+        let median_h = heights[heights.len() / 2];
+        if median_h <= 0.65 {
+            let mut u = dets[0].bbox;
+            for d in &dets[1..] {
+                u = rect_union(&u, &d.bbox);
+            }
+            seeds.push(pad_roi(&u, 0.12));
         }
     }
 
@@ -652,11 +694,38 @@ pub(crate) fn build_crowd_tile_rois(
         merged.push(cur);
     }
 
-    // Drop ROIs that already span nearly the whole frame (no resolution gain)
-    merged.retain(|r| !(r.width >= 0.82 && r.height >= 0.82));
+    // Split wide group/choir ROIs (> 52% frame width) horizontally into 2 overlapping tiles
+    let mut tiles: Vec<NormalizedRect> = Vec::new();
     merged.sort_by(|a, b| (b.width * b.height).total_cmp(&(a.width * a.height)));
-    merged.truncate(2);
-    merged
+    for r in merged {
+        if r.width > 0.52 {
+            let mid = r.x + r.width * 0.5;
+            let overlap = (r.width * 0.08).max(0.06);
+            let right_end = (r.x + r.width).min(1.0);
+            let left_end = (mid + overlap).min(right_end);
+            let right_start = (mid - overlap).max(r.x);
+            tiles.push(NormalizedRect {
+                x: r.x,
+                y: r.y,
+                width: (left_end - r.x).max(0.01),
+                height: r.height,
+            });
+            tiles.push(NormalizedRect {
+                x: right_start,
+                y: r.y,
+                width: (right_end - right_start).max(0.01),
+                height: r.height,
+            });
+        } else {
+            tiles.push(r);
+        }
+    }
+
+    // Drop any single tile that still spans nearly the whole frame (no resolution gain)
+    tiles.retain(|r| !(r.width >= 0.82 && r.height >= 0.82));
+    tiles.sort_by(|a, b| (b.width * b.height).total_cmp(&(a.width * a.height)));
+    tiles.truncate(2);
+    tiles
 }
 
 /// Remove fused group wrapper boxes that enclose >= 2 mutually distinct smaller person detections.
@@ -1086,11 +1155,20 @@ mod tests {
         let solo = vec![det(0.42, 0.12, 0.16, 0.72, 0.90)];
         assert!(build_crowd_tile_rois(&solo, 1920, 1080).is_empty());
 
-        // 2. Wide fused choir box -> generates 1 padded tile ROI
+        // 2. Wide fused choir box (padded width 0.546 > 0.52) -> auto-splits into 2 overlapping tiles
         let fused = vec![det(0.20, 0.25, 0.42, 0.40, 0.78)];
         let rois = build_crowd_tile_rois(&fused, 1920, 1080);
-        assert_eq!(rois.len(), 1);
-        assert!(rois[0].x < 0.20 && rois[0].width > 0.42);
+        assert_eq!(rois.len(), 2);
+        assert!(rois[0].x < 0.20 && rois[1].x + rois[1].width > 0.62);
+
+        // 2b. Dense crowd band fallback: 4 small separated people trigger padded band ROI
+        let small_group = vec![
+            det(0.10, 0.30, 0.08, 0.32, 0.75),
+            det(0.28, 0.30, 0.08, 0.32, 0.74),
+            det(0.46, 0.30, 0.08, 0.32, 0.73),
+            det(0.64, 0.30, 0.08, 0.32, 0.72),
+        ];
+        assert!(!build_crowd_tile_rois(&small_group, 1920, 1080).is_empty());
 
         // 3. Tight 4-person choir cluster -> generates 1 merged cluster ROI
         let cluster = vec![
@@ -1102,6 +1180,36 @@ mod tests {
         let croi = build_crowd_tile_rois(&cluster, 1920, 1080);
         assert_eq!(croi.len(), 1);
         assert!(croi[0].width > 0.37 && croi[0].width < 0.82);
+
+        // 3b. Full-stage wide choir spanning x=0.06..0.94 splits into 2 overlapping horizontal tiles
+        let wide_choir = vec![
+            det(0.06, 0.30, 0.11, 0.36, 0.78),
+            det(0.16, 0.30, 0.11, 0.36, 0.75),
+            det(0.26, 0.30, 0.11, 0.36, 0.73),
+            det(0.36, 0.30, 0.11, 0.36, 0.71),
+            det(0.46, 0.30, 0.11, 0.36, 0.69),
+            det(0.56, 0.30, 0.11, 0.36, 0.67),
+            det(0.66, 0.30, 0.11, 0.36, 0.65),
+            det(0.76, 0.30, 0.11, 0.36, 0.63),
+            det(0.83, 0.30, 0.11, 0.36, 0.61),
+        ];
+        let split_rois = build_crowd_tile_rois(&wide_choir, 1920, 1080);
+        assert_eq!(split_rois.len(), 2, "wide choir should split into 2 overlapping tiles");
+        assert!(split_rois[0].x < 0.10 && split_rois[1].x + split_rois[1].width > 0.90);
+        assert!(
+            split_rois[0].x + split_rois[0].width > split_rois[1].x + 0.08,
+            "left and right choir tiles must overlap across midpoint"
+        );
+
+        // 3c. Interior tile-seam sliver filter drops half-sliced seam boxes but keeps outer-edge & centered boxes
+        let left_tile = NormalizedRect { x: 0.0, y: 0.2, width: 0.56, height: 0.5 };
+        assert!(is_clipped_by_interior_tile_edge(&NormalizedRect { x: 0.51, y: 0.25, width: 0.05, height: 0.35 }, &left_tile));
+        assert!(!is_clipped_by_interior_tile_edge(&NormalizedRect { x: 0.0, y: 0.25, width: 0.08, height: 0.35 }, &left_tile));
+        assert!(!is_clipped_by_interior_tile_edge(&NormalizedRect { x: 0.20, y: 0.25, width: 0.10, height: 0.35 }, &left_tile));
+        assert!(!is_clipped_by_interior_tile_edge(
+            &NormalizedRect { x: 0.0, y: 0.25, width: 0.10, height: 0.35 },
+            &NormalizedRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+        ));
 
         // 4. Group wrapper box (0.78) enclosing 3 individual singers (0.65, 0.62, 0.58) is dropped
         let with_wrapper = vec![

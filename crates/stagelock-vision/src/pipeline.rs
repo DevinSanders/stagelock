@@ -20,7 +20,7 @@ pub fn evaluate_human_pose(
         return (true, det_confidence);
     }
 
-    const KP_THRESH: f32 = 0.35;
+    const KP_THRESH: f32 = 0.30;
     let pad_x = bbox.width * 0.15;
     let pad_y = bbox.height * 0.15;
     let min_x = bbox.x - pad_x;
@@ -52,18 +52,24 @@ pub fn evaluate_human_pose(
         ky_max = ky_max.max(kp.y);
     }
 
-    let spread_ok = total_kps > 0 && ((kx_max - kx_min) >= 0.02 || (ky_max - ky_min) >= 0.02);
+    // Bbox-relative spread rejects single-point hallucinations without deleting distant/back-row choir members
+    let min_spread_x = (bbox.width * 0.14).clamp(0.004, 0.02);
+    let min_spread_y = (bbox.height * 0.10).clamp(0.004, 0.02);
+    let spread_ok = total_kps >= 2
+        && ((kx_max - kx_min) >= min_spread_x || (ky_max - ky_min) >= min_spread_y);
 
     let is_human = if det_confidence < 0.55 {
-        total_kps >= 4 && upper_kps >= 2 && spread_ok
+        spread_ok && ((total_kps >= 4 && upper_kps >= 2) || (total_kps >= 3 && upper_kps >= 3))
     } else if det_confidence < 0.78 {
         total_kps >= 3 && (upper_kps >= 1 || total_kps >= 5) && spread_ok
     } else {
         (total_kps >= 1 && spread_ok) || det_confidence >= 0.85
     };
 
-    let adjusted_conf = if is_human && total_kps >= 5 && upper_kps >= 2 {
-        (det_confidence + 0.08).min(0.99)
+    let adjusted_conf = if is_human && total_kps >= 4 && upper_kps >= 2 {
+        (det_confidence + 0.10).max(0.48).min(0.99)
+    } else if is_human && total_kps >= 3 && upper_kps >= 3 {
+        (det_confidence + 0.08).max(0.42).min(0.99)
     } else {
         det_confidence
     };
@@ -466,7 +472,23 @@ mod tests {
         ];
         let (ok, boosted) = evaluate_human_pose(0.46, &bbox, &seated_person);
         assert!(ok);
-        assert!((boosted - 0.54).abs() < 1e-4);
+        assert!((boosted - 0.56).abs() < 1e-4);
+
+        // Small distant back-row choir member (0.045 x 0.12, 3 head/shoulder kps spanning 0.012)
+        let small_bbox = NormalizedRect {
+            x: 0.40,
+            y: 0.20,
+            width: 0.045,
+            height: 0.12,
+        };
+        let back_row_kps = vec![
+            kp(0.422, 0.220, 0.42),
+            kp(0.416, 0.214, 0.34),
+            kp(0.428, 0.214, 0.34),
+        ];
+        let (ok_br, boosted_br) = evaluate_human_pose(0.34, &small_bbox, &back_row_kps);
+        assert!(ok_br, "small back-row choir member with 3 upper kps must pass");
+        assert!(boosted_br >= 0.42, "verified back-row member must boost to spawn track ({boosted_br:.3})");
 
         // High-confidence silhouette back-view (conf 0.88, 0 confident keypoints) -> accepted
         assert!(evaluate_human_pose(0.88, &bbox, &weak_kps).0);

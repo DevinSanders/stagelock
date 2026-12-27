@@ -238,7 +238,7 @@ impl BotSortTracker {
         let mut high_idx = Vec::new();
         let mut low_idx = Vec::new();
         for (i, d) in detections.iter().enumerate() {
-            if d.confidence >= 0.45 {
+            if d.confidence >= 0.38 {
                 high_idx.push(i);
             } else if d.confidence >= 0.15 {
                 low_idx.push(i);
@@ -274,11 +274,21 @@ impl BotSortTracker {
                 };
 
                 // Hard anti-swap gate: never associate if appearance clearly disagrees.
-                // During isolated zoom transitions (no overlapping bystanders and high IoU),
-                // allow a relaxed threshold so losing legs at the bottom edge won't drop lock.
+                // Relax slightly for isolated zoom transitions OR high-IoU stationary group
+                // members whose heads remain aligned when a neighbor clips their box edge.
                 if let Some(sim) = emb_sim {
+                    let t_hx = tb.x + tb.width * 0.5;
+                    let t_hy = tb.y + tb.height * 0.18;
+                    let d_hx = det.bbox.x + det.bbox.width * 0.5;
+                    let d_hy = det.bbox.y + det.bbox.height * 0.18;
+                    let head_close = (t_hx - d_hx).hypot(t_hy - d_hy) < 0.04;
                     let isolated_high_iou = iou >= 0.55 && !det_overlapping[di];
-                    let min_sim = if isolated_high_iou { 0.42 } else { 0.58 };
+                    let group_anchored = iou >= 0.65 && head_close;
+                    let min_sim = if isolated_high_iou || group_anchored {
+                        0.40
+                    } else {
+                        0.58
+                    };
                     if sim < min_sim {
                         continue;
                     }
@@ -405,7 +415,7 @@ impl BotSortTracker {
                 let mut candidates: Vec<(f32, u64)> = self
                     .tracks
                     .iter()
-                    .filter(|t| t.missed == 0 && t.confidence >= 0.45)
+                    .filter(|t| t.missed == 0 && t.confidence >= 0.38)
                     .filter_map(|t| {
                         let sim = t.embedding.as_ref().map(|e| lock.gallery.similarity(e))?;
                         Some((sim, t.id))
@@ -694,5 +704,49 @@ mod tests {
         let s1 = tracker.step(vec![det(0.50, 0.50, emb_zoom)], &[None], 0.0, 0.0, true);
         assert_eq!(s1.subjects.len(), 1);
         assert_eq!(s1.subjects[0].track_id, tid);
+    }
+
+    #[test]
+    fn tight_six_person_choir_keeps_stable_ids_despite_neighbor_overlap_and_hsv_drift() {
+        let mut tracker = BotSortTracker::new();
+        let make_choir_frame = |drift: bool| -> Vec<RawDetection> {
+            (0..6)
+                .map(|i| {
+                    let x = 0.14 + i as f32 * 0.11; // overlapping shoulder-to-shoulder choir row
+                    let mut v = vec![0.05_f32; 16];
+                    v[i % 16] = 1.0;
+                    if drift {
+                        // Neighbor shifts into box edge -> cosine similarity drops to ~0.48
+                        v[i % 16] = 0.48;
+                        v[(i + 6) % 16] = 0.877;
+                    }
+                    RawDetection {
+                        bbox: NormalizedRect {
+                            x,
+                            y: 0.25,
+                            width: 0.14,
+                            height: 0.48,
+                        },
+                        confidence: 0.42, // below old 0.45 cutoff, above new 0.38 cutoff
+                        keypoints: Vec::new(),
+                        embedding: Some(AppearanceEmbedding::from_raw(v)),
+                    }
+                })
+                .collect()
+        };
+
+        let snap0 = tracker.step(make_choir_frame(false), &[None; 6], 0.0, 0.0, true);
+        assert_eq!(snap0.subjects.len(), 6, "all 6 occluded choir members must spawn tracks");
+        let mut ids0: Vec<u64> = snap0.subjects.iter().map(|s| s.track_id).collect();
+        ids0.sort_unstable();
+        let target_id = snap0.subjects[2].track_id;
+        assert_eq!(tracker.lock_track(target_id), Some(target_id));
+
+        let snap1 = tracker.step(make_choir_frame(true), &[None; 6], 0.0, 0.0, true);
+        assert_eq!(snap1.tracking_state, TrackingState::Locked);
+        assert_eq!(snap1.locked_track_id, Some(target_id));
+        let mut ids1: Vec<u64> = snap1.subjects.iter().map(|s| s.track_id).collect();
+        ids1.sort_unstable();
+        assert_eq!(ids0, ids1, "all 6 overlapping choir members must keep unbroken IDs");
     }
 }

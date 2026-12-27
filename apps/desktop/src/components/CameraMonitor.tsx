@@ -174,15 +174,17 @@ export const CameraMonitor: React.FC<Props> = ({
                   </text>
 
                   {showSkeleton &&
-                    s.keypoints.map((kp, idx) => (
-                      <circle
-                        key={idx}
-                        cx={kp.x * 1000}
-                        cy={kp.y * 562.5}
-                        r={s.is_locked ? "4.5" : "3.5"}
-                        fill={s.is_locked ? "#4ade80" : "#38bdf8"}
-                      />
-                    ))}
+                    s.keypoints
+                      .filter((kp) => kp.score >= 0.30)
+                      .map((kp, idx) => (
+                        <circle
+                          key={idx}
+                          cx={kp.x * 1000}
+                          cy={kp.y * 562.5}
+                          r={s.is_locked ? "4.5" : "3.5"}
+                          fill={s.is_locked ? "#4ade80" : "#38bdf8"}
+                        />
+                      ))}
                 </g>
               );
             })}
