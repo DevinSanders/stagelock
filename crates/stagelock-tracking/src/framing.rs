@@ -197,16 +197,16 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, _preset: FramingPreset)
     };
 
     let bottom_clipped = (b.y + b.height) >= 0.94;
-    let visible_ank_y = match (l_ank, r_ank) {
-        (Some(la), Some(ra)) => Some(la.y.max(ra.y)).filter(|&y| y < 0.95),
-        (Some(la), None) => Some(la.y).filter(|&y| y < 0.95),
-        (None, Some(ra)) => Some(ra.y).filter(|&y| y < 0.95),
+    let raw_ank_y = match (l_ank, r_ank) {
+        (Some(la), Some(ra)) => Some(la.y.max(ra.y)),
+        (Some(la), None) => Some(la.y),
+        (None, Some(ra)) => Some(ra.y),
         (None, None) => None,
     };
-    let visible_hip_y = match (l_hip, r_hip) {
-        (Some(lh), Some(rh)) => Some((lh.y + rh.y) * 0.5).filter(|&y| y < 0.95),
-        (Some(lh), None) => Some(lh.y).filter(|&y| y < 0.95),
-        (None, Some(rh)) => Some(rh.y).filter(|&y| y < 0.95),
+    let raw_hip_y = match (l_hip, r_hip) {
+        (Some(lh), Some(rh)) => Some((lh.y + rh.y) * 0.5),
+        (Some(lh), None) => Some(lh.y),
+        (None, Some(rh)) => Some(rh.y),
         (None, None) => None,
     };
     let sh_metrics = match (l_sh, r_sh) {
@@ -214,34 +214,52 @@ fn extract_anatomical_metrics(subject: &DetectedSubject, _preset: FramingPreset)
         _ => None,
     };
 
-    // Unified estimated full-body height `H_full` (normalized frame heights)
-    let est_full_h = if let Some(ank_y) = visible_ank_y.filter(|_| !bottom_clipped) {
-        // 1. Full body visible: eye-to-ankle spans ~86% of total standing height
-        let h_ank = (ank_y - raw_anchor_y).abs() / 0.86;
-        h_ank.max(b.height * 0.92)
-    } else if let Some(hip_y) = visible_hip_y {
-        // 2. Hips visible (Waist-Up or legs clipped): eye-to-hip spans ~45% of standing height
-        let h_hip = (hip_y - raw_anchor_y).abs() / 0.45;
-        if let Some((sh_w, _)) = sh_metrics {
-            let h_sh = sh_w / 0.145;
-            (0.70 * h_hip + 0.30 * h_sh).max(h_hip * 0.90)
-        } else {
-            h_hip
-        }
-    } else if let Some((sh_w, sh_y)) = sh_metrics {
-        // 3. Shoulders visible, hips off-screen (Close-Up / tight chest shot)
+    // Rotation-invariant upper-body estimate: weights vertical eye-to-shoulder span higher than
+    // shoulder width and clamps sideways profile foreshortening so turning torso doesn't pump zoom.
+    let h_upper = sh_metrics.map(|(sh_w, sh_y)| {
         let h_sh_w = sh_w / 0.145;
         let h_eye_sh = (sh_y - raw_anchor_y).abs() / 0.145;
-        (0.65 * h_sh_w + 0.35 * h_eye_sh).max(h_eye_sh * 0.85)
+        let blended = 0.55 * h_eye_sh + 0.45 * h_sh_w;
+        if h_eye_sh > 0.15 {
+            blended.clamp(h_eye_sh * 0.90, h_eye_sh * 1.25)
+        } else {
+            blended
+        }
+    });
+
+    // Smooth continuous hip blend across y = [0.88..0.96] (zero step cliff when hips clip)
+    let h_mid = match (raw_hip_y.filter(|&y| y < 0.96), h_upper) {
+        (Some(hip_y), Some(hu)) => {
+            let h_hip = (hip_y - raw_anchor_y).abs() / 0.45;
+            let hip_est = (0.70 * h_hip + 0.30 * hu).max(h_hip * 0.90);
+            let w_hip = ((0.96 - hip_y) / 0.08).clamp(0.0, 1.0);
+            Some(w_hip * hip_est + (1.0 - w_hip) * hu)
+        }
+        (Some(hip_y), None) => Some((hip_y - raw_anchor_y).abs() / 0.45),
+        (None, Some(hu)) => Some(hu),
+        (None, None) => None,
+    };
+
+    // Unified estimated full-body height `H_full` (normalized frame heights) with smooth ankle fade
+    let est_full_h = if let Some(ank_y) = raw_ank_y.filter(|&y| !bottom_clipped && y < 0.96) {
+        let h_ank = ((ank_y - raw_anchor_y).abs() / 0.86).max(b.height * 0.92);
+        if let Some(hm) = h_mid {
+            let w_ank = ((0.96 - ank_y) / 0.08).clamp(0.0, 1.0);
+            w_ank * h_ank + (1.0 - w_ank) * hm
+        } else {
+            h_ank
+        }
+    } else if let Some(hm) = h_mid {
+        hm
     } else if let (Some(le), Some(re)) = (l_eye, r_eye) {
-        // 4. Extreme close-up: only eyes visible (16:9 IPD ≈ 0.022 * H_full)
+        // Extreme close-up: only eyes visible (16:9 IPD ≈ 0.022 * H_full)
         let eye_w = (le.x - re.x).abs();
         (eye_w / 0.022).max(b.width * 4.4)
     } else if bottom_clipped {
-        // 5a. No keypoints, bottom clipped: infer full-body height from 16:9 width
+        // No keypoints, bottom clipped: infer full-body height from 16:9 width
         (b.width * 4.4).max(b.height)
     } else {
-        // 5b. No keypoints, unclipped body bbox
+        // No keypoints, unclipped body bbox
         b.height.max(b.width * 3.2)
     };
 
@@ -456,5 +474,70 @@ mod tests {
         cfg.preset = FramingPreset::FullHeight;
         let sa = solver.compute(&single_ank, &cfg, 0.0, 0.033);
         assert!((sa.subject_scale - 0.72).abs() < 0.10, "got {}", sa.subject_scale);
+    }
+
+    #[test]
+    fn waist_up_hip_fade_is_continuous_and_shoulder_rotation_is_damped() {
+        let mut solver = FramingSolver::new();
+        let mut cfg = FramingConfig::default();
+        cfg.preset = FramingPreset::WaistUp;
+
+        // Sweep hip_y across the bottom edge [0.86..=0.98] in 0.01 steps: zero discontinuous jumps
+        let mut prev_scale: Option<f32> = None;
+        for step in 0..=12 {
+            let hip_y = 0.86 + step as f32 * 0.01;
+            let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+            kps[1] = Keypoint2D { x: 0.484, y: 0.26, score: 0.95 };
+            kps[2] = Keypoint2D { x: 0.516, y: 0.26, score: 0.95 };
+            kps[5] = Keypoint2D { x: 0.392, y: 0.475, score: 0.95 };
+            kps[6] = Keypoint2D { x: 0.608, y: 0.475, score: 0.95 };
+            kps[11] = Keypoint2D { x: 0.425, y: hip_y, score: 0.92 };
+            kps[12] = Keypoint2D { x: 0.575, y: hip_y, score: 0.92 };
+            let subj = DetectedSubject {
+                track_id: 1,
+                bbox: NormalizedRect { x: 0.35, y: 0.08, width: 0.30, height: 0.90 },
+                confidence: 0.95,
+                is_locked: true,
+                identity_similarity: Some(0.95),
+                keypoints: kps,
+                face_sharpness: None,
+            };
+            let s = solver.compute(&subj, &cfg, 0.0, 0.033).subject_scale;
+            if let Some(ps) = prev_scale {
+                let delta = (s - ps).abs();
+                assert!(
+                    delta < 0.08,
+                    "hip_y={hip_y:.2} caused discontinuous scale jump {ps:.3} -> {s:.3} (delta={delta:.3})"
+                );
+            }
+            prev_scale = Some(s);
+        }
+
+        // Turning shoulders 30% narrower in Close-Up should shift estimated scale by < 10%
+        cfg.preset = FramingPreset::CloseUp;
+        let make_cu = |half_sh_w: f32| {
+            let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+            kps[1] = Keypoint2D { x: 0.473, y: 0.333, score: 0.95 };
+            kps[2] = Keypoint2D { x: 0.527, y: 0.333, score: 0.95 };
+            kps[5] = Keypoint2D { x: 0.50 - half_sh_w, y: 0.688, score: 0.95 };
+            kps[6] = Keypoint2D { x: 0.50 + half_sh_w, y: 0.688, score: 0.95 };
+            DetectedSubject {
+                track_id: 1,
+                bbox: NormalizedRect { x: 0.25, y: 0.05, width: 0.50, height: 0.92 },
+                confidence: 0.95,
+                is_locked: true,
+                identity_similarity: Some(0.95),
+                keypoints: kps,
+                face_sharpness: None,
+            }
+        };
+        let front = solver.compute(&make_cu(0.178), &cfg, 0.0, 0.033).subject_scale;
+        let turned = solver.compute(&make_cu(0.178 * 0.70), &cfg, 0.0, 0.033).subject_scale;
+        let rel_shift = ((front - turned) / front).abs();
+        assert!(
+            rel_shift < 0.11,
+            "30% shoulder foreshortening should shift scale <= ~10%, got {:.1}% ({front:.3} -> {turned:.3})",
+            rel_shift * 100.0
+        );
     }
 }

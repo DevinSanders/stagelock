@@ -451,4 +451,98 @@ mod tests {
         assert!((y_waist_1 - 0.26).abs() < 0.08, "waist-up eyes should sit near 0.26, got {y_waist_1:.3}");
         assert!((y_full_2 - 0.17).abs() < 0.08, "full-height eyes should sit near 0.17, got {y_full_2:.3}");
     }
+
+    #[test]
+    fn high_latency_close_up_and_waist_up_avoid_overcorrection_and_jitter() {
+        // 1. Close-Up (3.2x zoom) with 233ms (7-frame @ 30fps) latency: smooth pan, minimal overshoot, zero reversals
+        let mut q: VecDeque<PtzVelocity> = VecDeque::from(vec![PtzVelocity::default(); 7]);
+        let mut cam_pan = 0.0_f32;
+        let cam_zoom = 3.2_f32;
+        let mut ctrl = CameraTrackingController::new(CameraCalibration {
+            latency_ms: 233.0,
+            ..CameraCalibration::default()
+        });
+        let mut cfg = FramingConfig::default();
+        cfg.auto_track_enabled = true;
+        cfg.preset = FramingPreset::CloseUp;
+        cfg.rule_of_thirds = RuleOfThirds::Center;
+
+        let world_x = 0.25 / cam_zoom; // 0.25 frame width to the right
+        let dt = 1.0 / 30.0;
+        let mut max_overshoot = 0.0_f32;
+        let mut prev_sign = 0_i8;
+        let mut reversals = 0_u32;
+
+        let make_cu_subj = |pan: f32, eye_y: f32, sh_half: f32, hip_y: Option<f32>| {
+            let sx = 0.5 + (world_x - pan) * cam_zoom;
+            let mut kps = vec![Keypoint2D { x: 0.0, y: 0.0, score: 0.0 }; 17];
+            kps[1] = Keypoint2D { x: sx - 0.027, y: eye_y, score: 0.96 };
+            kps[2] = Keypoint2D { x: sx + 0.027, y: eye_y, score: 0.96 };
+            kps[5] = Keypoint2D { x: sx - sh_half, y: eye_y + 0.355, score: 0.95 };
+            kps[6] = Keypoint2D { x: sx + sh_half, y: eye_y + 0.355, score: 0.95 };
+            if let Some(hy) = hip_y {
+                kps[11] = Keypoint2D { x: sx - sh_half * 0.7, y: hy, score: 0.92 };
+                kps[12] = Keypoint2D { x: sx + sh_half * 0.7, y: hy, score: 0.92 };
+            }
+            DetectedSubject {
+                track_id: 1,
+                bbox: NormalizedRect {
+                    x: (sx - sh_half * 1.2).clamp(0.0, 1.0),
+                    y: 0.05,
+                    width: (sh_half * 2.4).clamp(0.08, 0.95),
+                    height: 0.92,
+                },
+                confidence: 0.96,
+                is_locked: true,
+                identity_similarity: Some(0.95),
+                keypoints: kps,
+                face_sharpness: Some(0.9),
+            }
+        };
+
+        let mut last_out = None;
+        for _ in 0..180 {
+            let s = make_cu_subj(cam_pan, 0.333, 0.178, None);
+            let out = ctrl.tick(&cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
+            let p = out.ptz_velocity.pan;
+            let sign = if p > 0.02 { 1 } else if p < -0.02 { -1 } else { 0 };
+            if sign != 0 {
+                if prev_sign != 0 && sign != prev_sign {
+                    reversals += 1;
+                }
+                prev_sign = sign;
+            }
+            q.push_back(out.ptz_velocity);
+            let active = q.pop_front().unwrap_or_default();
+            cam_pan += active.pan * 0.45 * dt;
+            let err_x = s.keypoints[1].x * 0.5 + s.keypoints[2].x * 0.5 - 0.5;
+            if err_x < 0.0 {
+                max_overshoot = max_overshoot.max(-err_x);
+            }
+            last_out = Some(out);
+        }
+        assert!(max_overshoot < 0.04, "Close-Up overshoot must stay < 0.04, got {max_overshoot:.4}");
+        assert_eq!(reversals, 0, "Close-Up pan must not oscillate/reverse directions");
+        assert_eq!(last_out.unwrap().ptz_velocity.pan, 0.0, "Close-Up must settle to exact 0.0 pan");
+
+        // 2. Waist-Up with flickering hips across y=0.92..0.97 + nodding (±0.025) + turning shoulders (±25%)
+        let mut wu_ctrl = CameraTrackingController::new(CameraCalibration::default());
+        let mut wu_cfg = FramingConfig::default();
+        wu_cfg.auto_track_enabled = true;
+        wu_cfg.preset = FramingPreset::WaistUp;
+        wu_cfg.rule_of_thirds = RuleOfThirds::Center;
+
+        for i in 0..90 {
+            let phase = i as f32 * 0.35;
+            let nod_y = 0.26 + phase.sin() * 0.025;
+            let hip_y = 0.945 + (phase * 0.7).cos() * 0.025;
+            let sh_half = 0.107 * (1.0 - 0.25 * (phase * 0.4).sin().abs());
+            let mut s = make_cu_subj(world_x, nod_y, sh_half, Some(hip_y));
+            s.keypoints[5].y = nod_y + 0.215;
+            s.keypoints[6].y = nod_y + 0.215;
+            let out = wu_ctrl.tick(&wu_cfg, TrackingState::Locked, Some(&s), 0.9, TallyState::Off, dt);
+            assert_eq!(out.ptz_velocity.zoom, 0.0, "Waist-Up hip flicker/rotation must emit 0.0 zoom");
+            assert_eq!(out.ptz_velocity.tilt, 0.0, "Waist-Up nodding must emit 0.0 tilt");
+        }
+    }
 }

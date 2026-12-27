@@ -6,28 +6,16 @@
 //! 5. Decoupled Slow Zoom + Per-Camera Speed Calibration Mapping
 
 pub use stagelock_core::CameraCalibration;
-use stagelock_core::{FramingConfig, PtzVelocity, TallyState};
+use stagelock_core::{FramingConfig, FramingPreset, PtzVelocity, TallyState};
 
 use crate::framing::FramingError;
 use crate::one_euro::OneEuroFilter;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct AxisState {
     engaged: bool,
     velocity: f32,
     accel: f32,
-    prev_err: f32,
-}
-
-impl Default for AxisState {
-    fn default() -> Self {
-        Self {
-            engaged: false,
-            velocity: 0.0,
-            accel: 0.0,
-            prev_err: 0.0,
-        }
-    }
 }
 
 pub struct SmoothMotionController {
@@ -45,9 +33,9 @@ pub struct SmoothMotionController {
 impl SmoothMotionController {
     pub fn new(calibration: CameraCalibration) -> Self {
         Self {
-            filter_x: OneEuroFilter::new(1.1, 4.0, 1.0),
-            filter_y: OneEuroFilter::new(1.0, 3.0, 1.0),
-            filter_z: OneEuroFilter::new(0.5, 1.5, 1.0),
+            filter_x: OneEuroFilter::new(0.75, 2.0, 1.0),
+            filter_y: OneEuroFilter::new(0.65, 1.6, 1.0),
+            filter_z: OneEuroFilter::new(0.35, 0.8, 1.0),
             pan: AxisState::default(),
             tilt: AxisState::default(),
             zoom: AxisState::default(),
@@ -101,8 +89,19 @@ impl SmoothMotionController {
         let ey = self.filter_y.filter(framing.err_y, dt);
         let ez = self.filter_z.filter(framing.err_zoom, dt);
 
-        // Zoom-compensated angular gain (telephoto shots require finer speeds!)
-        let zoom_comp = 1.0 / (1.0 + 2.2 * self.estimated_zoom_level);
+        // Closed-loop visual magnification scaling derived directly from live anatomical scale
+        // and shot preset (immune to drifted open-loop zoom integration).
+        let scale_mag = (framing.subject_scale / 0.76).clamp(0.85, 4.0);
+        let preset_floor = match config.preset {
+            FramingPreset::FullHeight => 1.0,
+            FramingPreset::WaistUp => 1.65,
+            FramingPreset::CloseUp => 2.50,
+        };
+        let visual_mag = scale_mag.max(preset_floor);
+        let zoom_comp = (1.0 / visual_mag).clamp(0.22, 1.0);
+        let vel_scale = (1.0 / visual_mag.powf(0.85)).clamp(0.28, 1.0);
+        let accel_scale = vel_scale.max(0.45);
+
         // Tally-aware broadcast damping: gentler on-air movements while Live on Program
         let tally_scale = if tally == TallyState::Program && config.tally_damping_enabled {
             0.62
@@ -111,18 +110,34 @@ impl SmoothMotionController {
         };
         let speed_cap = config.max_speed.clamp(0.1, 1.0) * tally_scale;
 
-        // Velocity feed-forward ONLY assists when error is actively growing (subject walking away),
-        // preventing braking stalls as the camera smoothly closes in on the inner settle zone.
+        // Tight-shot dead-zone scaling eliminates micro-hunting in Waist-Up / Close-Up
+        let dz_mult = match config.preset {
+            FramingPreset::FullHeight => 1.0,
+            FramingPreset::WaistUp => 1.15,
+            FramingPreset::CloseUp => 1.35,
+        };
+        let eff_dz_x = (config.deadzone_x * dz_mult).clamp(0.02, 0.35);
+        let eff_dz_y = (config.deadzone_y * dz_mult).clamp(0.02, 0.35);
+        let eff_dz_z = match config.preset {
+            FramingPreset::FullHeight => config.deadzone_zoom,
+            FramingPreset::WaistUp | FramingPreset::CloseUp => config.deadzone_zoom.max(0.15),
+        }
+        .clamp(0.05, 0.45);
+
+        // Velocity feed-forward ONLY assists deliberate walking (past 0.08 deadband) when error
+        // is actively growing, scaled down for telephoto magnification.
         let latency_s = (self.calibration.latency_ms / 1000.0).clamp(0.05, 0.50);
+        let lead_s = (latency_s * 0.55).clamp(0.05, 0.20);
         let vx = self.filter_x.velocity();
         let vy = self.filter_y.velocity();
-        let ff_pan = if vx * ex > 0.0 {
-            vx * (0.18 + latency_s * 0.35)
+        let vz = self.filter_z.velocity();
+        let ff_pan = if vx.abs() > 0.08 && vx * ex > 0.0 {
+            vx * (0.14 + latency_s * 0.25) * zoom_comp
         } else {
             0.0
         };
-        let ff_tilt = if vy * ey > 0.0 {
-            vy * (0.14 + latency_s * 0.25)
+        let ff_tilt = if vy.abs() > 0.08 && vy * ey > 0.0 {
+            vy * (0.10 + latency_s * 0.18) * zoom_comp
         } else {
             0.0
         };
@@ -130,13 +145,15 @@ impl SmoothMotionController {
         let pan_cmd = step_axis(
             &mut self.pan,
             ex,
+            vx,
             ff_pan,
-            config.deadzone_x.clamp(0.02, 0.35),
-            2.10 * zoom_comp * self.calibration.pan_scale,
-            0.09 * zoom_comp,
-            speed_cap,
-            2.6 * tally_scale,
-            12.0 * tally_scale,
+            eff_dz_x,
+            1.45 * zoom_comp * self.calibration.pan_scale,
+            0.14 * zoom_comp,
+            speed_cap * 0.90 * vel_scale,
+            2.0 * tally_scale * accel_scale,
+            9.0 * tally_scale * accel_scale,
+            lead_s,
             self.calibration.min_effective_speed,
             dt,
         );
@@ -144,34 +161,44 @@ impl SmoothMotionController {
         let tilt_cmd = step_axis(
             &mut self.tilt,
             ey,
+            vy,
             ff_tilt,
-            config.deadzone_y.clamp(0.02, 0.35),
-            1.75 * zoom_comp * self.calibration.tilt_scale,
-            0.08 * zoom_comp,
-            speed_cap * 0.80,
-            2.1 * tally_scale,
-            9.5 * tally_scale,
+            eff_dz_y,
+            1.15 * zoom_comp * self.calibration.tilt_scale,
+            0.12 * zoom_comp,
+            speed_cap * 0.72 * vel_scale,
+            1.6 * tally_scale * accel_scale,
+            7.5 * tally_scale * accel_scale,
+            lead_s,
             self.calibration.min_effective_speed,
             dt,
         );
 
-        // Decoupled slow optical zoom with wider dead-zone to eliminate "zoom breathing"
+        // Decoupled slow optical zoom with wider tight-shot dead-zone; damp while pan/tilt slews
+        // so zoom doesn't fight horizontal/vertical centering.
+        let zoom_slew_damp = if pan_cmd.abs() > 0.10 || tilt_cmd.abs() > 0.10 {
+            0.55
+        } else {
+            1.0
+        };
         let zoom_cmd = step_axis(
             &mut self.zoom,
             ez,
+            vz,
             0.0,
-            config.deadzone_zoom.clamp(0.05, 0.45),
-            0.75 * self.calibration.zoom_scale,
+            eff_dz_z,
+            0.70 * self.calibration.zoom_scale,
             0.06,
-            (speed_cap * 0.55).min(0.45),
+            (speed_cap * 0.55).min(0.45) * zoom_slew_damp,
             0.85 * tally_scale,
             3.5 * tally_scale,
+            lead_s,
             0.04,
             dt,
         );
 
-        // Integrate estimated zoom position for ongoing zoom-compensated pan/tilt gain
-        self.estimated_zoom_level = (self.estimated_zoom_level + zoom_cmd * dt * 0.12).clamp(0.0, 1.0);
+        // Keep estimated zoom level aligned with measured magnification for UI/diagnostics
+        self.estimated_zoom_level = ((visual_mag - 1.0) / 3.0).clamp(0.0, 1.0);
 
         PtzVelocity {
             pan: pan_cmd,
@@ -203,6 +230,7 @@ impl SmoothMotionController {
 fn step_axis(
     axis: &mut AxisState,
     err: f32,
+    smooth_derr: f32,
     feed_forward: f32,
     outer_dz: f32,
     kp: f32,
@@ -210,32 +238,38 @@ fn step_axis(
     max_vel: f32,
     max_accel: f32,
     max_jerk: f32,
+    lead_s: f32,
     min_effective_speed: f32,
     dt: f32,
 ) -> f32 {
-    // Stage 2: Nested Dead-Zone Hysteresis
-    let inner_settle = outer_dz * 0.35;
+    // Stage 2: Nested Dead-Zone Hysteresis + Smith-predictor lead-braking
+    let inner_settle = outer_dz * 0.45;
     if axis.engaged {
-        if err.abs() <= inner_settle {
+        let closing = err * smooth_derr < 0.0;
+        let predicted_err = if closing {
+            err + smooth_derr * lead_s
+        } else {
+            err
+        };
+        if err.abs() <= inner_settle
+            || (closing && (predicted_err * err <= 0.0 || predicted_err.abs() <= inner_settle))
+        {
             axis.engaged = false;
         }
     } else if err.abs() > outer_dz {
         axis.engaged = true;
     }
 
-    let derr = (err - axis.prev_err) / dt;
-    axis.prev_err = err;
-
     let desired_vel = if !axis.engaged {
         0.0
     } else {
-        // Gentle proportional drive right down to inner_settle with derivative damping
+        // Gentle proportional drive right down to inner_settle with smooth One-Euro derivative damping
         let shaped = (err.abs() * 0.55 + (err.abs() - inner_settle).max(0.0) * 0.45) * err.signum();
-        let raw = shaped * kp + derr * kd + feed_forward;
+        let raw = shaped * kp + smooth_derr * kd + feed_forward;
         raw.clamp(-max_vel, max_vel)
     };
 
-    // Stage 4: S-Curve Acceleration & Jerk Limiting
+    // Stage 4: S-Curve Acceleration & Jerk Limiting (stronger zero-overshoot braking to stop)
     let v = s_curve_ramp(axis, desired_vel, max_accel, max_jerk, dt);
 
     // Motor deadband guard: cleanly zero out tiny residual commands when settling
@@ -249,13 +283,33 @@ fn step_axis(
 }
 
 fn s_curve_ramp(axis: &mut AxisState, target_vel: f32, max_accel: f32, max_jerk: f32, dt: f32) -> f32 {
-    let desired_accel = ((target_vel - axis.velocity) / dt).clamp(-max_accel, max_accel);
-    let da = (desired_accel - axis.accel).clamp(-max_jerk * dt, max_jerk * dt);
-    axis.accel += da;
-    axis.velocity += axis.accel * dt;
+    let braking_to_zero = target_vel.abs() < 1e-4;
+    let eff_accel = if braking_to_zero {
+        max_accel * 2.2
+    } else {
+        max_accel
+    };
+    let eff_jerk = if braking_to_zero {
+        max_jerk * 2.5
+    } else {
+        max_jerk
+    };
 
-    // Prevent overshoot when ramping to zero
-    if target_vel.abs() < 1e-4 && axis.velocity.abs() < 0.01 {
+    let prev_v = axis.velocity;
+    let desired_accel = ((target_vel - prev_v) / dt).clamp(-eff_accel, eff_accel);
+    let da = (desired_accel - axis.accel).clamp(-eff_jerk * dt, eff_jerk * dt);
+    axis.accel += da;
+    let next_v = prev_v + axis.accel * dt;
+
+    // Never overshoot target velocity (eliminates reverse-kick pulses when stopping)
+    if (prev_v - target_vel) * (next_v - target_vel) <= 0.0 {
+        axis.velocity = target_vel;
+        axis.accel = 0.0;
+    } else {
+        axis.velocity = next_v;
+    }
+
+    if braking_to_zero && axis.velocity.abs() < 0.01 {
         axis.velocity = 0.0;
         axis.accel = 0.0;
     }
@@ -309,5 +363,44 @@ mod tests {
             v_on = v_on.max(on_air.update_locked(&err(0.45, 0.0, 0.0), &cfg, TallyState::Program, 0.033).pan);
         }
         assert!(v_off > v_on * 1.25, "Program tally should dampen peak pan speed ({v_on:.3} vs {v_off:.3})");
+    }
+
+    #[test]
+    fn braking_to_zero_never_reverses_and_close_up_scales_speed_down() {
+        // Verify zero reverse-kick when ramping from +0.35 straight to 0.0
+        let mut axis = AxisState {
+            engaged: false,
+            velocity: 0.35,
+            accel: 0.2,
+        };
+        for _ in 0..30 {
+            let v = s_curve_ramp(&mut axis, 0.0, 2.0, 9.0, 0.033);
+            assert!(v >= 0.0, "braking from positive velocity must never kick negative, got {v:.4}");
+        }
+        assert_eq!(axis.velocity, 0.0);
+
+        // Verify Close-Up emits significantly gentler pan speed than Full-Height for same error
+        let mut full = SmoothMotionController::new(CameraCalibration::default());
+        let mut close = SmoothMotionController::new(CameraCalibration::default());
+        let mut cfg_full = FramingConfig::default();
+        cfg_full.preset = FramingPreset::FullHeight;
+        let mut cfg_close = FramingConfig::default();
+        cfg_close.preset = FramingPreset::CloseUp;
+
+        let mut e_full = err(0.30, 0.0, 0.0);
+        e_full.subject_scale = 0.76;
+        let mut e_close = err(0.30, 0.0, 0.0);
+        e_close.subject_scale = 2.45;
+
+        let mut peak_full = 0.0_f32;
+        let mut peak_close = 0.0_f32;
+        for _ in 0..35 {
+            peak_full = peak_full.max(full.update_locked(&e_full, &cfg_full, TallyState::Off, 0.033).pan);
+            peak_close = peak_close.max(close.update_locked(&e_close, &cfg_close, TallyState::Off, 0.033).pan);
+        }
+        assert!(
+            peak_close < peak_full * 0.55,
+            "Close-Up peak pan ({peak_close:.3}) should be <55% of Full-Height ({peak_full:.3})"
+        );
     }
 }

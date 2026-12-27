@@ -93,12 +93,12 @@ impl ViscaIpDriver {
         let pan_speed = if pan_dir == 0x03 {
             0x01
         } else {
-            ((pan.abs() * 23.0).round() as u8 + 1).clamp(1, 0x18)
+            ((pan.abs() * 23.0).floor() as u8 + 1).clamp(1, 0x18)
         };
         let tilt_speed = if tilt_dir == 0x03 {
             0x01
         } else {
-            ((tilt.abs() * 19.0).round() as u8 + 1).clamp(1, 0x14)
+            ((tilt.abs() * 19.0).floor() as u8 + 1).clamp(1, 0x14)
         };
 
         vec![0x81, 0x01, 0x06, 0x01, pan_speed, tilt_speed, pan_dir, tilt_dir, 0xFF]
@@ -370,7 +370,7 @@ mod tests {
         );
         assert_eq!(
             ViscaIpDriver::encode_pan_tilt(-0.5, 0.5),
-            vec![0x81, 0x01, 0x06, 0x01, 0x0D, 0x0B, 0x01, 0x01, 0xFF]
+            vec![0x81, 0x01, 0x06, 0x01, 0x0C, 0x0A, 0x01, 0x01, 0xFF]
         );
     }
 
@@ -417,6 +417,9 @@ mod tests {
         let pt = ViscaIpDriver::encode_pan_tilt(99.0, -99.0);
         assert_eq!(pt[4], 0x18, "pan speed must clamp at VISCA max 0x18");
         assert_eq!(pt[5], 0x14, "tilt speed must clamp at VISCA max 0x14");
+        let creep = ViscaIpDriver::encode_pan_tilt(0.035, 0.035);
+        assert_eq!(creep[4], 0x01, "gentle close-up pan must select creep speed 0x01");
+        assert_eq!(creep[5], 0x01, "gentle close-up tilt must select creep speed 0x01");
 
         let z_in = ViscaIpDriver::encode_zoom(42.0);
         assert_eq!(z_in[4], 0x27, "tele zoom speed must clamp at 7");
